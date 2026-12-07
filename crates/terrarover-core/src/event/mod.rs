@@ -9,7 +9,7 @@ mod indicator;
 
 pub use indicator::{IndicatorObserver, IndicatorPorts};
 
-use crate::command::{Command, CommandRejected};
+use crate::command::{Command, CommandRejected, RequestId};
 use crate::ports::{LightReading, LineReading, WheelSpeeds};
 use crate::state::RoverState;
 use crate::units::{Distance, Rgb, Timestamp, Voltage};
@@ -71,6 +71,16 @@ pub enum RoverEvent {
         command: Command,
         /// Why it was refused.
         reason: CommandRejected,
+    },
+    /// Outcome of a [`Request`](crate::command::Request) that carried an
+    /// identifier (ADR 0016). Published after [`RoverEvent::CommandRejected`]
+    /// when the request was refused. For indicator commands, `Ok` means
+    /// "relayed to the indicator observer", not "applied" (ADR 0012).
+    CommandOutcome {
+        /// Identifier of the request.
+        id: RequestId,
+        /// Result of the state machine.
+        result: Result<(), CommandRejected>,
     },
     /// A safety rule intervened.
     SafetyTripped(SafetyTrip),

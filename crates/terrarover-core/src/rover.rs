@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::command::{Command, CommandRejected, DriveCommand, HeadPose, ModeKind};
+use crate::command::{Command, CommandRejected, DriveCommand, HeadPose, ModeKind, Request};
 use crate::config::RoverConfig;
 use crate::event::{IndicatorRequest, RoverEvent, RoverObserver, SafetyTrip, Telemetry};
 use crate::head::{HeadController, HeadOwner};
@@ -80,8 +80,9 @@ pub enum RoverError {
 /// Application facade of the rover: the single entry point used by the runtime.
 ///
 /// Facade pattern: hides ports, state machine, modes and safety rules behind
-/// `handle_command` / `tick`. Owns its ports; dropping it brakes the motors
-/// and releases the head (RAII pattern).
+/// `handle_command` (`handle_request` for correlated requests, ADR 0016) /
+/// `tick`. Owns its ports; dropping it brakes the motors and releases the
+/// head (RAII pattern).
 pub struct Rover {
     ports: RoverPorts,
     config: RoverConfig,
@@ -210,6 +211,23 @@ impl Rover {
         if let Err(reason) = result {
             tracing::debug!(?command, %reason, "command rejected");
             self.emit(&RoverEvent::CommandRejected { command, reason });
+        }
+        result
+    }
+
+    /// Handles a [`Request`]: like [`Rover::handle_command`], then, if the
+    /// request carries an identifier, publishes
+    /// [`RoverEvent::CommandOutcome`] with the result (ADR 0016), so that the
+    /// adapter that sent it can acknowledge the outcome to its client.
+    ///
+    /// # Errors
+    /// Same as [`Rover::handle_command`]; on refusal,
+    /// [`RoverEvent::CommandRejected`] is emitted before the outcome.
+    pub fn handle_request(&mut self, request: Request) -> Result<(), CommandRejected> {
+        let Request { id, command } = request;
+        let result = self.handle_command(command);
+        if let Some(id) = id {
+            self.emit(&RoverEvent::CommandOutcome { id, result });
         }
         result
     }
@@ -708,6 +726,7 @@ mod tests {
     //! the integration tests, ADR 0002).
 
     use super::*;
+    use crate::command::RequestIds;
     use crate::ports::{LightReading, LineReading};
     use crate::units::{Distance, Speed, Voltage};
     use std::sync::Mutex;
@@ -908,6 +927,62 @@ mod tests {
             .unwrap();
         rover.handle_command(Command::EmergencyStop).unwrap();
         assert!(calls(&log).is_empty());
+    }
+
+    /// Correlation events published since construction.
+    fn outcomes(log: &Log) -> Vec<RoverEvent> {
+        log.lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    RoverEvent::CommandOutcome { .. } | RoverEvent::CommandRejected { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn correlated_request_reports_its_outcome() {
+        let (mut rover, log) = rover();
+        let ids = RequestIds::new();
+        let accepted = ids.next();
+        let refused = ids.next();
+        rover
+            .handle_request(Request::correlated(accepted, Command::Stop))
+            .unwrap();
+        // Idle: nothing to resume.
+        assert_eq!(
+            rover.handle_request(Request::correlated(refused, Command::Resume)),
+            Err(CommandRejected::NotAllowedInState)
+        );
+        assert_eq!(
+            outcomes(&log),
+            [
+                RoverEvent::CommandOutcome {
+                    id: accepted,
+                    result: Ok(())
+                },
+                RoverEvent::CommandRejected {
+                    command: Command::Resume,
+                    reason: CommandRejected::NotAllowedInState
+                },
+                RoverEvent::CommandOutcome {
+                    id: refused,
+                    result: Err(CommandRejected::NotAllowedInState)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn anonymous_request_reports_no_outcome() {
+        let (mut rover, log) = rover();
+        rover.handle_request(Command::Stop.into()).unwrap();
+        assert!(outcomes(&log).is_empty());
     }
 
     #[test]

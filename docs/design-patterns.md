@@ -19,7 +19,7 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer`, `terrarover::observers` | Diffuser les événements sans couplage. |
 | [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
-| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}` | Unités et grandeurs matérielles typées. |
+| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}` | Unités, grandeurs matérielles et identifiants typés. |
 | [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump` | Libérer = mettre en sécurité, arrêter = joindre. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 
@@ -254,6 +254,11 @@ stateDiagram-v2
 ## 5. Command
 
 - **Où** : `terrarover_core::command::Command` (enum), consommé par `Rover::handle_command`.
+  Sur le canal de commandes, une `Command` voyage dans une `Request` (`terrarover_core::command`),
+  qui peut porter un `RequestId` : le rover publie alors `RoverEvent::CommandOutcome` avec le
+  résultat (`Rover::handle_request`, ADR 0016). Les commandes restent de simples données ;
+  l'identifiant est à côté, pas dans chaque variante. Freenove, le superviseur et les signaux
+  envoient des requêtes anonymes (`id: None`).
 - **Pourquoi** : tous les adaptateurs entrants (TCP Freenove, signaux, superviseur du watchdog
   via `Command::WatchdogTripped`, tests, futur protocole maison) produisent le même type de donnée. Une `Command` traverse un canal entre threads, se
   journalise, se rejoue dans un test de scénario, et son traitement est centralisé (validation
@@ -268,15 +273,18 @@ stateDiagram-v2
 
 ```mermaid
 sequenceDiagram
-    participant R as FreenoveRemoteServer
+    participant R as adaptateur (ex. futur serveur TRP)
     participant Q as canal borné
     participant C as thread contrôle
     participant V as Rover
-    R->>Q: try_send(Command::SetMode(LineFollowing))
+    participant O as ChannelObserver (filtre de l'adaptateur)
+    R->>Q: try_send(Request { id, Command::SetMode(LineFollowing) })
     C->>Q: try_recv()
-    Q-->>C: Command
-    C->>V: handle_command(Command)
+    Q-->>C: Request
+    C->>V: handle_request(Request)
     V-->>C: Ok ou CommandRejected
+    V->>O: RoverEvent::CommandOutcome { id, result } (si id présent)
+    O-->>R: événement relayé (canal borné)
 ```
 
 ## 6. Observer
@@ -298,8 +306,9 @@ sequenceDiagram
   Les tests s'abonnent avec un observateur enregistreur pour vérifier les transitions.
 - **Contraintes** : appel synchrone depuis la boucle de contrôle → un observateur ne bloque
   jamais ; `ChannelObserver` relaie vers un `sync_channel` borné par `try_send` et compte les
-  événements perdus ; il ne relaie que `Telemetry` et `BatteryLow`, seuls utilisés par le
-  protocole Freenove.
+  événements perdus. Il y en a **un par adaptateur réseau**, chacun avec son filtre
+  (`EventFilter`) : `freenove_events` ne garde que `Telemetry` et `BatteryLow`, seuls utilisés
+  par le protocole Freenove ; le protocole TRP aura le sien (ADR 0015 § 9).
 - **Alternatives écartées** : bus d'événements global (Mediator / singleton, interdit par
   `CLAUDE.md` : pas de globales) ; canaux `crossbeam` de diffusion (dépendance supplémentaire
   pour un besoin couvert par un `Vec<Box<dyn RoverObserver>>`) ; scrutation de l'état par les
@@ -318,7 +327,10 @@ classDiagram
     class LogObserver
     class ChannelObserver {
         -sender: SyncSender~RoverEvent~
+        -filter: EventFilter
         -dropped: Arc~AtomicU64~
+        +new(sender)
+        +with_filter(sender, filter)
     }
     class IndicatorObserver {
         -buzzer: Option~Box~Buzzer~~
@@ -347,7 +359,7 @@ classDiagram
 ## 7. Facade
 
 - **Où** : `terrarover_core::rover::Rover`.
-- **Pourquoi** : le runtime n'a besoin que de `handle_command` et `tick` ; la façade masque
+- **Pourquoi** : le runtime n'a besoin que de `handle_request` (ou `handle_command`) et `tick` ; la façade masque
   l'orchestration (sûreté, lecture paresseuse des capteurs, stratégie, gouverneur, tête,
   événements) et garantit l'ordre des étapes du cycle. Elle est aussi le point unique où les
   ports sont possédés, donc où le `Drop` sécurisant s'applique.
@@ -363,7 +375,7 @@ classDiagram
 
 ```mermaid
 flowchart LR
-    RT["runtime"] -->|"handle_command / tick"| F["Rover (Facade)"]
+    RT["runtime"] -->|"handle_request / tick"| F["Rover (Facade)"]
     F --> SM["RoverState"]
     F --> SF["safety"]
     F --> MD["DriveMode"]
@@ -459,7 +471,10 @@ sequenceDiagram
     haute en 1/4096 de période), `PulseWidth` (µs), `AdcChannel` (0–7), `I2cAddress` (7 bits),
     `PwmFrequency` (24–1526 Hz, plage du prescaler) ; `terrarover_hardware::drivetrain::Duty`
     (±4095, rapport cyclique signé d'un moteur, seul point de conversion `Speed` → registre) ;
-    `terrarover_hardware::config::GpioLine` (offset de ligne GPIO).
+    `terrarover_hardware::config::GpioLine` (offset de ligne GPIO) ;
+  - `terrarover_core::command::RequestId` (implémenté) : identifiant de corrélation d'une
+    requête, non nul, créé **uniquement** par l'allocateur partagé `RequestIds` (champ privé) :
+    deux adaptateurs ne peuvent pas obtenir le même (ADR 0016).
 - **Pourquoi** : les erreurs typiques d'un robot sont des confusions d'unités (cm/mm, degrés
   Freenove 0–180 contre angle centré, duty contre ratio). Le type porte l'invariant (bornes) et
   la conversion (`TryFrom`) est l'unique endroit où une valeur brute entre.

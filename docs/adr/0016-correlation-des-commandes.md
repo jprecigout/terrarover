@@ -84,15 +84,25 @@ sequenceDiagram
 | Identifiant ajouté à `RoverEvent::CommandRejected` seulement | Pas de confirmation positive : l'absence de refus ne prouve pas le traitement (requête encore en file) |
 | Rapprocher les refus par égalité de commande (FIFO) | Faux dès que deux commandes identiques se suivent ou qu'une est acceptée |
 
+## Notes de mise en œuvre (2026-12-07, étape 1 du plan de l'ADR 0015)
+
+Écarts entre la décision ci-dessus et le code, validés en revue :
+
+| # | Décision | Code | Raison |
+|---|---|---|---|
+| 1 | `handle_command` appelle `handle_request` | **`handle_request` appelle `handle_command`**, puis publie `CommandOutcome` si `id` est présent | Comportement identique (`CommandRejected` puis `CommandOutcome`, rien de plus pour une requête anonyme) ; `handle_command` reste inchangé |
+| 2 | `From<Command>` seul | Ajouts : `Request::correlated(id, command)`, `RequestIds::new()` (`const`), `RequestId::get()`, `PartialOrd`/`Ord` sur `RequestId` | Construction lisible d'une requête corrélée ; allocateur constructible en `static` ; tri dans les tests et les journaux |
+| 3 | `Arc<RequestIds>` injecté à la composition | **Pas encore injecté** : aucun adaptateur n'émet d'identifiant | Sera injecté avec son premier consommateur, `remote::trp` (étape 5 du plan de l'ADR 0015) |
+| 4 | Diffusion vers plusieurs adaptateurs | `ChannelObserver::with_filter(sender, EventFilter)` ; `ChannelObserver::new` garde le filtre Freenove (`freenove_events`) | Un observateur par adaptateur (ADR 0015 § 9) ; le filtre TRP viendra avec TRP |
+
 ## Conséquences
 
 - ✅ Acquittement « accepté / refusé par la machine d'états », sans ambiguïté.
 - ✅ Producteurs existants inchangés hors du type du canal (`command.into()`).
 - ✅ Les commandes restent de simples données (pattern Command, `design-patterns.md` § 5).
-- ⚠️ Changer le canal ne suffit pas pour qu'un adaptateur reçoive `CommandOutcome` : `ChannelObserver`
-  (`crates/terrarover/src/observers.rs`) ne relaie aujourd'hui que `Telemetry` et
-  `BatteryLow`. Il faut un `ChannelObserver` par adaptateur, avec un filtre propre (ADR 0015
-  § 9).
+- ⚠️ Changer le canal ne suffit pas pour qu'un adaptateur reçoive `CommandOutcome` : il lui
+  faut son propre `ChannelObserver`, avec un filtre qui garde cet événement (ADR 0015 § 9 ;
+  `ChannelObserver::with_filter`, note de mise en œuvre n° 4).
 - ⚠️ Un `CommandOutcome` peut être perdu si le canal d'événements de l'adaptateur est plein :
   le client TRP considère un `Outcome` absent au bout de 1 s comme « inconnu » et relit l'état
   dans la télémétrie.

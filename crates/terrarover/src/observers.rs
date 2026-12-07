@@ -19,8 +19,8 @@ use terrarover_core::event::{RoverEvent, RoverObserver};
 /// Writes rover events to the `tracing` log.
 ///
 /// Observer pattern (concrete observer). Levels: safety trips and battery
-/// alerts at `warn`, state changes at `info`, refused commands at `debug`,
-/// telemetry at `trace`.
+/// alerts at `warn`, state changes at `info`, refused commands and request
+/// outcomes at `debug`, telemetry at `trace`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LogObserver;
 
@@ -37,6 +37,9 @@ impl RoverObserver for LogObserver {
             RoverEvent::CommandRejected { command, reason } => {
                 tracing::debug!(?command, %reason, "command rejected");
             }
+            RoverEvent::CommandOutcome { id, result } => {
+                tracing::debug!(%id, ?result, "request outcome");
+            }
             RoverEvent::Telemetry(telemetry) => tracing::trace!(?telemetry, "telemetry"),
             RoverEvent::IndicatorRequested(request) => {
                 tracing::debug!(?request, "indicator requested");
@@ -46,24 +49,49 @@ impl RoverObserver for LogObserver {
     }
 }
 
-/// Relays rover events to the network thread without blocking.
+/// Selects the events a [`ChannelObserver`] relays to its adapter.
 ///
-/// Observer pattern (concrete observer). Events that do not fit in the
-/// bounded queue are dropped and counted: the control loop must never wait
-/// for the network (ADR 0003). Only the events the remote protocol can use
-/// are forwarded.
+/// A plain function pointer rather than `Box<dyn Fn>`: a filter only looks at
+/// the event (no captured state), and a pointer keeps the observer `Clone`
+/// and `Debug` without any allocation.
+pub type EventFilter = fn(&RoverEvent) -> bool;
+
+/// Events used by the Freenove protocol: telemetry and battery alerts.
+///
+/// Cloning the other events would only fill the queue of the network thread.
+#[must_use]
+pub fn freenove_events(event: &RoverEvent) -> bool {
+    matches!(event, RoverEvent::Telemetry(_) | RoverEvent::BatteryLow(_))
+}
+
+/// Relays rover events to one network thread without blocking.
+///
+/// Observer pattern (concrete observer). Each network adapter gets its own
+/// observer, subscribed with `Rover::subscribe`, and its own [`EventFilter`]
+/// (ADR 0015 § 9): only the events that adapter can use are cloned. Events
+/// that do not fit in the bounded queue are dropped and counted: the control
+/// loop must never wait for the network (ADR 0003).
 #[derive(Debug, Clone)]
 pub struct ChannelObserver {
     sender: SyncSender<RoverEvent>,
+    filter: EventFilter,
     dropped: Arc<AtomicU64>,
 }
 
 impl ChannelObserver {
-    /// Relays to `sender`.
+    /// Relays the events of the Freenove protocol ([`freenove_events`]) to
+    /// `sender`.
     #[must_use]
     pub fn new(sender: SyncSender<RoverEvent>) -> Self {
+        Self::with_filter(sender, freenove_events)
+    }
+
+    /// Relays to `sender` the events accepted by `filter`.
+    #[must_use]
+    pub fn with_filter(sender: SyncSender<RoverEvent>, filter: EventFilter) -> Self {
         Self {
             sender,
+            filter,
             dropped: Arc::default(),
         }
     }
@@ -77,9 +105,7 @@ impl ChannelObserver {
 
 impl RoverObserver for ChannelObserver {
     fn on_event(&mut self, event: &RoverEvent) {
-        // The Freenove protocol only reports telemetry and battery alerts:
-        // cloning the other events would only fill the queue.
-        if !matches!(event, RoverEvent::Telemetry(_) | RoverEvent::BatteryLow(_)) {
+        if !(self.filter)(event) {
             return;
         }
         match self.sender.try_send(event.clone()) {
@@ -121,6 +147,19 @@ mod tests {
         drop(rx);
         // Never panics once the receiver is gone.
         observer.on_event(&RoverEvent::BatteryLow(Voltage::from_millivolts(6_500)));
+    }
+
+    #[test]
+    fn custom_filter_selects_the_relayed_events() {
+        let (tx, rx) = sync_channel(4);
+        let mut observer =
+            ChannelObserver::with_filter(tx, |event| matches!(event, RoverEvent::SafetyTripped(_)));
+        observer.on_event(&RoverEvent::BatteryLow(Voltage::from_millivolts(6_700)));
+        observer.on_event(&RoverEvent::SafetyTripped(SafetyTrip::LinkTimeout));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [RoverEvent::SafetyTripped(SafetyTrip::LinkTimeout)]
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@
 //! | [`banner`] | Start-up banner, version line, colour/terminal rules ([`banner::Presentation`]) |
 //! | [`config`] | TOML configuration file ([`config::Config`]) |
 //! | [`runtime`] | Threads, channels, [`runtime::Supervisor`], [`runtime::SignalHandler`], ordered shutdown |
-//! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] |
+//! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] (one per network adapter, with its [`observers::EventFilter`]) |
 //! | `sim` | Simulated composition and real-time clock pump (feature `sim`) |
 //!
 //! `anyhow` is used here and only here (`CLAUDE.md`): errors are reported to

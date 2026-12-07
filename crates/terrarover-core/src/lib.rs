@@ -31,7 +31,9 @@ pub mod safety;
 pub mod state;
 pub mod units;
 
-pub use command::{Command, CommandRejected, DriveCommand, HeadPose, ModeKind};
+pub use command::{
+    Command, CommandRejected, DriveCommand, HeadPose, ModeKind, Request, RequestId, RequestIds,
+};
 pub use config::RoverConfig;
 pub use event::{RoverEvent, RoverObserver};
 pub use rover::{Rover, RoverError, RoverPorts, RoverStatus};
