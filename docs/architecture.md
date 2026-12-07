@@ -1755,7 +1755,9 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 
 ## 14. Évolutions prévues
 
-- Protocole maison (heartbeat, acquittements) à côté du protocole Freenove (nouvel adaptateur
-  entrant, aucun changement du cœur).
+- Protocole maison TRP à côté du protocole Freenove : client navigateur servi en HTTPS,
+  WebSocket + Noise `NNpsk0` (clé partagée), heartbeat, homme mort, acquittements, vidéo ;
+  Freenove suspendu pendant une session TRP (ADR 0015, proposé). Seule modification du cœur :
+  corrélation des commandes (`Request`, `CommandOutcome`, ADR 0016, proposé).
 - Mode de vision (`DriveMode` recevant des caractéristiques d'image calculées hors du cycle).
 - Navigation (planification) au-dessus des modes : nouveau module du cœur, mêmes ports.

@@ -34,6 +34,8 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [0012](adr/0012-indicateurs-possedes-par-observateur.md) | Buzzer et LED possédés par le seul `IndicatorObserver` | accepté |
 | [0013](adr/0013-frein-de-test-a-la-reprise.md) | Frein de test écrit par `handle_command` lors d'une reprise après panne (amende l'ADR 0011) | accepté |
 | [0014](adr/0014-detection-perte-de-lien-freenove.md) | Détection de la perte de lien du protocole Freenove : keepalive TCP, `idle_timeout`, réessais (amende les ADR 0007 et 0009) | accepté |
+| [0015](adr/0015-protocole-maison-trp.md) | Protocole maison TRP pour un client navigateur : HTTPS, WebSocket, Noise `NNpsk0`, heartbeat, acquittements, vidéo ; Freenove suspendu pendant une session TRP (complète les ADR 0009 et 0014) | proposé |
+| [0016](adr/0016-correlation-des-commandes.md) | Corrélation des commandes et de leur résultat dans le cœur : `Request`, `RequestId`, `CommandOutcome` (amende l'ADR 0009) | proposé |
 
 Format d'un ADR : statut, date, **Contexte**, **Décision**, **Alternatives considérées**,
 **Conséquences**. Un ADR accepté n'est pas modifié : on le remplace par un nouvel ADR qui le

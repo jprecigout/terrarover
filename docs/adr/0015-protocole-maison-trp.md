@@ -1,0 +1,405 @@
+# ADR 0015 — Protocole maison TRP (TerraRover Protocol) pour un client navigateur
+
+- **Statut** : proposé (options tranchées par l'utilisateur le 2026-12-07, voir « Décisions de
+  l'utilisateur »)
+- **Date** : 2026-12-07
+- **Décideurs** : software-architect, utilisateur
+- **Complète** : ADR 0009 (« un protocole maison sera un second adaptateur »), ADR 0014
+  (détection de perte de lien, risque résiduel)
+- **S'appuie sur** : ADR 0016 (corrélation des commandes dans le cœur)
+
+## Contexte
+
+L'ADR 0009 a retenu le protocole TCP Freenove pour disposer tout de suite d'un client, en
+consignant ses limites :
+
+| # | Limite relevée (ADR 0009, ADR 0014) | Effet |
+|---|---|---|
+| L1 | Aucune authentification | Quiconque sur le réseau local pilote le rover |
+| L2 | Aucune intégrité ni confidentialité | Un ordre peut être injecté ou modifié en transit (usurpation ARP sur le Wi-Fi) ; télémétrie et vidéo lisibles |
+| L3 | Aucun heartbeat | Lien à demi ouvert détecté en ≈ 5 s (keepalive TCP), jusqu'à 75 s hors Linux |
+| L4 | Aucun acquittement | Le client ne sait pas si `Stop`, un changement de mode ou un arrêt d'urgence a été pris en compte |
+| L5 | Client muet pendant l'appui d'une touche | `command_timeout` relevé à 5 s : une touche maintenue après une perte de lien roule jusqu'à 5 s |
+| L6 | Pas de versionnement | Toute évolution casse le client |
+| L7 | Commandes du cœur inaccessibles | `EmergencyStop`, `Resume`, `SetMode(Manual)` explicite, `Drive(Arcade)` |
+| L8 | Vidéo (port 8000) en clair, sans authentification | Quiconque sur le réseau voit la caméra |
+
+Contraintes :
+
+- le client Freenove reste utilisable (décision de l'utilisateur) ;
+- threads synchrones, pas de runtime async (ADR 0003) ;
+- ne pas inventer de cryptographie : n'assembler que des constructions éprouvées ;
+- le cœur n'est modifié que pour la corrélation des acquittements (ADR 0016).
+
+### Décisions de l'utilisateur (2026-12-07)
+
+| # | Question | Réponse |
+|---|---|---|
+| 1 | Client cible | **Navigateur** (PC et téléphone) |
+| 2 | Clé partagée unique ou clé par client | **Une clé unique** (PSK) |
+| 3 | Modifier le cœur pour un acquittement « accepté par la machine d'états » | **Oui** (ADR 0016) |
+| 4 | Désactiver Freenove dès qu'un client TRP est connecté | **Oui** |
+| 5 | Vidéo dans TRP | **Dès la version 1** |
+
+## Décision
+
+### 1. Vue d'ensemble
+
+Le rover sert lui-même le client : une page web statique, avec un module WebAssembly qui
+contient le code protocolaire en Rust. Tout passe par **un seul port HTTPS**.
+
+```mermaid
+flowchart LR
+    subgraph NAV["Navigateur (PC ou téléphone)"]
+        UI["Page pilote<br/>HTML + JS"] --- WASM["terrarover-trp (WASM)<br/>Noise + postcard"]
+    end
+    subgraph ROVER["Rover"]
+        TLS["TLS (rustls)<br/>port 8443"]
+        ST["Fichiers statiques<br/>(intégrés au binaire)"]
+        CTL["trp::control<br/>session de commande"]
+        VID["trp::video<br/>session vidéo"]
+        ARB{{"RemoteArbiter"}}
+    end
+    FC["Client Freenove"] -->|"TCP 5000 / 8000"| FS["freenove::*"]
+
+    UI -->|"GET /"| TLS --> ST
+    WASM -->|"WSS /trp/control"| TLS --> CTL
+    WASM -->|"WSS /trp/video"| TLS --> VID
+    CTL --> ARB
+    FS --> ARB
+    ARB -->|"try_send(Request)"| CH["canal de commandes borné"]
+    CH --> RT["thread control → Rover"]
+    RT -->|"RoverEvent (diffusion)"| CTL
+    RT -->|"RoverEvent (diffusion)"| FS
+```
+
+Nouveaux éléments :
+
+| Élément | Rôle |
+|---|---|
+| Crate `terrarover-trp` | Types de fil, encodage postcard, session Noise, machine d'états de session ; **sans E/S**, compilé pour `aarch64` (serveur) et `wasm32` (navigateur) |
+| `terrarover-remote::web` | Serveur HTTPS synchrone : TLS (`rustls`), analyse HTTP minimale (`httparse`), fichiers statiques, montée en WebSocket (`tungstenite`, mode bloquant), **poignée de main Noise et `Hello`** (délai 2 s), puis remise de la session établie au thread de session |
+| `terrarover-remote::trp` | Sessions de commande et de vidéo établies, délais de lien, homme mort, relais d'événements |
+| `terrarover-remote::arbiter` | `RemoteArbiter` : quel protocole a le droit de piloter, caméra partagée (§ 7, § 8) |
+| Crate `terrarover-pilot-web` | Client navigateur : glue `wasm-bindgen`, page HTML/CSS/JS, clavier, manette, joystick tactile |
+
+### 2. Pourquoi HTTPS **et** Noise
+
+Le navigateur impose ses règles :
+
+- il ne parle pas TCP brut : le transport est **WebSocket** ;
+- la page, son JavaScript et son WebAssembly viennent du rover. **Servis en HTTP, ils
+  pourraient être remplacés en transit** par une page piégée qui volerait la clé saisie. Seul
+  HTTPS garantit l'intégrité du code client ;
+- l'API Gamepad (manette) n'est disponible que dans un contexte sécurisé (HTTPS) dans les
+  navigateurs récents (à vérifier sur les navigateurs visés).
+
+Le rôle de chaque couche :
+
+| Couche | Apporte | Ne suffit pas seule parce que… |
+|---|---|---|
+| TLS (certificat du rover) | Intégrité de la page et du WASM, contexte sécurisé, chiffrement | N'authentifie pas le client ; ne protège plus rien si l'utilisateur accepte un avertissement de certificat |
+| Noise `NNpsk0` (clé partagée) | Authentification **mutuelle** par la PSK, clés éphémères par session, anti-rejeu | Ne protège pas le code de la page qui la manipule |
+
+Avec `NNpsk0`, le premier message (`→ psk, e`) peut être rejoué par un tiers : le rover
+n'est sûr de parler au détenteur de la PSK qu'à la réception du **premier message de
+transport** du client (le `Hello`), qu'un tiers sans PSK ne peut pas chiffrer. C'est pourquoi
+une session n'est dite **authentifiée** qu'après un `Hello` déchiffré, et que rien (arbitre,
+caméra) ne bouge avant.
+
+Le double chiffrement coûte peu (ChaCha20 sur Cortex-A53 : bien au-delà du débit vidéo
+visé, à mesurer sur le Zero 2 W).
+
+**Certificat** : une autorité de certification locale créée avec `mkcert` sur le PC de
+l'utilisateur, installée **une fois** sur chaque appareil client ; certificat serveur pour
+`terrarover.local` et l'adresse IP du rover, copié sur le rover (`trp.web.cert_file`,
+`trp.web.key_file`). Procédure dans `deploiement.md`. Sans cette autorité, le navigateur
+affiche un avertissement ; le passer reste possible mais fait perdre la garantie d'intégrité
+de la page (consigné en Conséquences).
+
+### 3. Clé partagée (PSK)
+
+- 32 octets aléatoires, générés par `terrarover keygen` (`getrandom`), affichés en base64
+  (QR code : évolution possible).
+- Sur le rover : fichier `trp.psk_file` (défaut `/etc/terrarover/trp.key`), jamais dans
+  le TOML. TRP **refuse de démarrer** si le fichier est lisible par un autre que son
+  propriétaire (mode plus large que `0600`).
+- Dans le navigateur : saisie (collage) à la première connexion ; case « Se souvenir sur cet
+  appareil » qui la garde dans `localStorage` (origine du rover seulement).
+- Rotation : nouveau fichier, redémarrage du service, nouvelle saisie dans les navigateurs.
+- Défense contre l'épuisement : une poignée de main à la fois, délai 2 s ; après un échec,
+  attente croissante par adresse IP (1 s, doublée jusqu'à 30 s), journalisée en `warn`. La PSK
+  de 256 bits rend la force brute impossible : ce délai protège le CPU.
+
+### 4. Format sur le fil
+
+```
+message WebSocket binaire = message Noise (≤ 65 535 octets)
+clair = postcard(Frame { seq: u32, body: Body })
+```
+
+- Poignée de main `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` (crate `snow`, compatible `wasm32`) :
+  deux messages (`→ psk, e` puis `← e, ee`), puis messages de transport.
+- En `wasm32-unknown-unknown`, `getrandom` doit utiliser son backend JavaScript
+  (`crypto.getRandomValues` : fonctionnalité `js` en 0.2, `wasm_js` en 0.3).
+- Nonce Noise implicite : une trame modifiée, rejouée, supprimée ou réordonnée rompt le
+  déchiffrement et **ferme la session** (→ `LinkLost` si elle pilotait).
+- Types de fil (`terrarover_trp::wire`) **distincts** des types du cœur ; conversion à la
+  frontière, valeurs hors plage **refusées**, jamais saturées.
+- Versionnement : `Hello { versions }` → `Welcome { version }` ; sans version commune,
+  `Goodbye(UnsupportedVersion)`. Les `enum` de fil ne reçoivent que des variantes ajoutées en
+  fin ; toute rupture passe par une nouvelle version.
+
+Messages de la session de commande :
+
+| Sens | Messages |
+|---|---|
+| Navigateur → rover | `Hello`, `Drive { throttle, turn }` (millièmes, `-1000..=1000`), `Wheels { left, right }`, `Stop`, `SetMode`, `PointHead { pan, tilt }`, `SetBuzzer`, `SetLeds`, `EmergencyStop`, `Resume`, `Subscribe(topics)`, `Ping { t }`, `Goodbye` |
+| Rover → navigateur | `Welcome`, `Ack { seq, Queued \| Refused(reason) }`, `Outcome { seq, Accepted \| Rejected(reason) }`, `Pong { t, state }`, `Event(StateChanged \| Telemetry \| SafetyTripped \| BatteryLow)`, `Goodbye(reason)` |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant N as Navigateur (WASM)
+    participant W as remote::web
+    participant C as trp::control
+    participant A as RemoteArbiter
+    participant R as thread control
+
+    N->>W: WSS /trp/control (TLS)
+    N->>W: Noise (psk, e)
+    W->>N: Noise (e, ee)
+    N->>W: Hello { versions 1..=1 }
+    Note over W: session authentifiée (Hello déchiffré)
+    W->>C: session établie (canal borné)
+    C->>A: trp_connected()
+    A->>A: Stop, Freenove suspendu (fermeture des clients)
+    C->>N: Welcome { version 1, ping 200 ms, link_timeout 1 s, drive_refresh 300 ms }
+    loop toutes les 100 ms pendant la conduite
+        N->>C: Drive { throttle, turn }
+        C->>R: try_send(Request anonyme)
+    end
+    loop toutes les 200 ms
+        N->>C: Ping { t }
+        C->>N: Pong { t, state }
+    end
+    N->>C: SetMode(LineFollowing), seq 7
+    C->>R: try_send(Request { id, SetMode })
+    C->>N: Ack { seq 7, Queued }
+    R-->>C: RoverEvent::CommandOutcome { id, Err(HeadBusy…) } (ADR 0016)
+    C->>N: Outcome { seq 7, Rejected(…) }
+```
+
+### 5. Heartbeat (L3) et homme mort (L5)
+
+Les délais sont **portés par l'adaptateur** : `rover.safety.require_heartbeat` reste à `false`
+(il couperait le client Freenove quand celui-ci est actif).
+
+| Mécanisme | Défaut | Déclencheur | Effet |
+|---|---|---|---|
+| Heartbeat navigateur | `Ping` toutes les 200 ms | — | Toute trame valide repousse l'échéance de lien |
+| Délai de lien (`trp.link_timeout`) | **1 s** | Aucune trame valide pendant 1 s | `LinkLost`, fermeture |
+| Homme mort (`trp.drive_refresh`) | **300 ms** | Dernier ordre = conduite non nulle, non répété depuis 300 ms | `Stop` (réessayé) ; la session reste ouverte |
+| Onglet masqué | — | Événement `visibilitychange` (page cachée) | Le client envoie `Stop` et cesse d'émettre |
+
+- Le navigateur **répète** l'ordre de conduite à 10 Hz tant que la commande est tenue : une page
+  figée arrête le rover en 300 ms.
+- Un onglet en arrière-plan voit ses minuteries ralenties (≥ 1 s) : le heartbeat cesse, le
+  rover s'arrête. C'est voulu (sûreté par défaut).
+- Le navigateur surveille les `Pong` : sans réponse pendant 1 s, il affiche « lien perdu »,
+  cesse d'émettre et tente une reconnexion.
+- Chaque session établie est tenue par une **garde RAII** (`SessionGuard`) qui envoie
+  `LinkLost` dans son `Drop`, y compris lors d'une panique du thread de session ; l'envoi est
+  réessayé tant que la file est pleine, abandonné si la boucle de contrôle a disparu ou à
+  l'arrêt (comme l'ADR 0014), pour qu'un `Drop` ne bloque jamais :
+  un thread de session mort ne laisse pas un mode autonome lancé par TRP sans borne de lien.
+- Les couches 1 et 2 de l'ADR 0007 et le keepalive TCP de l'ADR 0014 restent actifs sur la
+  connexion : filets de sécurité.
+
+### 6. Acquittements (L4)
+
+Deux niveaux, grâce à l'ADR 0016 :
+
+1. `Ack { seq, Queued | Refused(reason) }` — immédiat, par l'adaptateur : ordre valide et
+   déposé dans la file, ou refusé (`QueueFull`, `InvalidValue`, `Unsupported`) ; sur
+   `QueueFull`, `Stop` et `EmergencyStop` ne sont pas refusés mais réessayés (ci-dessous).
+2. `Outcome { seq, Accepted | Rejected(reason) }` — quand le thread de contrôle l'a traité :
+   `Rover::handle_request` publie `RoverEvent::CommandOutcome { id, result }`.
+
+- Concernés : `Stop`, `SetMode`, `EmergencyStop`, `Resume`, `PointHead`, `SetLeds`,
+  `SetBuzzer`. Pour `SetLeds` et `SetBuzzer`, `Accepted` signifie « relayé à l'observateur
+  des indicateurs », pas « appliqué » (ADR 0012).
+- **Pas de réémission dans une session** : sur TCP + Noise, une trame ne peut pas se perdre
+  sans que la session se ferme (§ 4). Le `seq` sert à corréler, pas à réémettre. Après une
+  reconnexion, le navigateur relit l'état dans `Pong` et les événements, puis décide.
+- `Stop`, `EmergencyStop` et `LinkLost` sont réessayés côté serveur tant que la file est
+  pleine (comme l'ADR 0014).
+- Ordres de conduite (`Drive`, `Wheels`) : flux remplacé à 10 Hz ; leur trame porte un `seq`
+  mais ils sont remis au cœur **sans `RequestId`** (ADR 0016), donc ni `Ack` ni `Outcome`,
+  sauf refus d'adaptateur. La télémétrie montre ce qui est appliqué.
+
+### 7. Coexistence avec Freenove : `RemoteArbiter`
+
+Un seul protocole pilote à la fois. Une session TRP **authentifiée** (après `Hello`) suspend
+Freenove ; une poignée de main ratée ne change rien.
+
+```mermaid
+stateDiagram-v2
+    [*] --> FreenoveOuvert
+    FreenoveOuvert --> TrpActif : session TRP authentifiée
+    TrpActif --> Reprise : fin de session (LinkLost)
+    Reprise --> TrpActif : reconnexion TRP
+    Reprise --> FreenoveOuvert : resume_delay écoulé (30 s)
+```
+
+- Entrée dans `TrpActif` : **`Stop` toujours envoyé** (réessayé), que Freenove ait piloté ou
+  non, puis fermeture des clients Freenove 5000 et 8000.
+- Pendant `TrpActif` et `Reprise`, les serveurs Freenove (5000 **et** 8000) acceptent puis
+  ferment aussitôt toute connexion (journalisé).
+- `Reprise` laisse au navigateur le temps de se reconnecter après une coupure Wi-Fi, sans qu'un
+  client Freenove non authentifié ne prenne la main entre-temps.
+- `remote.enabled = false` coupe Freenove définitivement.
+- Une seule session de commande TRP à la fois. La poignée de main et le `Hello` ayant lieu
+  dans `remote-web` (§ 9), une seconde session peut s'authentifier pendant que la première
+  occupe `remote-trp-ctl` : sans `takeover`, `remote-web` lui répond `Goodbye(Busy)` ; avec
+  `Hello { takeover: true }`, elle est déposée dans le canal de remise, et le thread de session,
+  qui le consulte à chaque scrutation, envoie `Stop` puis ferme l'ancienne session avant de
+  prendre la nouvelle.
+- `RemoteArbiter` est une machine d'états (pattern **State**) partagée par les serveurs
+  (`Arc`, injecté à la composition) ; ce n'est pas un bus d'événements (Mediator, écarté dans
+  `design-patterns.md`).
+
+### 8. Vidéo (L8) dès la version 1
+
+- Connexion séparée `WSS /trp/video`, avec **sa propre** poignée de main Noise sur la même
+  PSK. Séparée de la commande pour que la vidéo ne retarde jamais un `Ping` ou un `Stop`
+  (blocage en tête de file sur une même connexion TCP).
+- Une image JPEG (`Camera::latest_frame()`) est découpée en morceaux de 60 Kio au plus
+  (limite d'un message Noise) : `VideoChunk { frame, index, count, data }`.
+- **Pas de file d'attente** : si l'image précédente n'est pas encore partie, la nouvelle est
+  sautée. `trp.max_frame_rate` borne le débit (défaut 15 i/s).
+- La caméra démarre à l'ouverture de la session vidéo et s'arrête à sa fermeture, comme pour
+  Freenove (`architecture.md` § 3.2 n° 7). Une seule session vidéo à la fois : une seconde
+  session authentifiée reçoit `Goodbye(Busy)`, sauf avec `takeover`, qui remplace l'ancienne
+  (même règle que la commande, § 7).
+- La caméra est partagée par les deux serveurs vidéo : son démarrage et son arrêt passent par
+  `RemoteArbiter`, qui **compte les utilisateurs** (arrêt au dernier). Sans cela, le serveur
+  Freenove fermé par l'arbitre arrêterait la caméra que TRP vient de démarrer.
+- Affichage : `Blob` → `createImageBitmap` → `<canvas>`.
+
+### 9. Threads et événements
+
+- Nouveau thread `remote-web` (acceptation, TLS, fichiers statiques, poignée de main Noise et
+  `Hello` avec délai de 2 s), `remote-trp-ctl` et `remote-trp-video` (une session établie
+  chacun, reçue de `remote-web` par un canal borné) : nombre fixe, sockets bloquants avec
+  délais, comme l'ADR 0003. Les requêtes sont traitées séquentiellement, taille et délai
+  bornés.
+- Le canal de commandes transporte désormais des `Request` (ADR 0016).
+- Les `RoverEvent` doivent atteindre deux adaptateurs. `Rover::subscribe` accepte déjà
+  plusieurs observateurs : la racine de composition abonne **un `ChannelObserver` par
+  adaptateur**, chacun avec son propre filtre. Celui de Freenove reste `Telemetry` et
+  `BatteryLow` ; celui de TRP ajoute `StateChanged`, `SafetyTripped` et `CommandOutcome`
+  (aujourd'hui, `ChannelObserver` filtre tout le reste, `architecture.md` § 3.3 n° 11).
+  `try_send` : un événement est perdu si le canal est plein, comme aujourd'hui.
+
+### 10. Configuration
+
+```toml
+[remote]                           # Freenove : section actuelle inchangée, plus resume_delay
+enabled = true
+# … réglages actuels (adresses, idle_timeout, keepalive_*, write_timeout, …)
+resume_delay = "30s"               # Freenove fermé jusqu'à 30 s après la fin d'une session TRP
+
+[trp]
+enabled = true
+psk_file = "/etc/terrarover/trp.key"   # mode 0600 exigé
+link_timeout = "1s"
+drive_refresh = "300ms"
+handshake_timeout = "2s"
+max_frame_rate = 15
+
+[trp.web]
+address = "0.0.0.0:8443"
+cert_file = "/etc/terrarover/tls/cert.pem"
+key_file = "/etc/terrarover/tls/key.pem"
+max_request_bytes = 8192
+```
+
+Le TOML est lu avec `deny_unknown_fields` : garder `[remote]` à plat évite un désérialiseur sur
+mesure pour un alias.
+
+## Alternatives considérées
+
+| Alternative | Pourquoi écartée |
+|---|---|
+| HTTP + WebSocket + Noise (sans TLS) | Page et WASM remplaçables en transit : vol de la PSK ; manette indisponible hors HTTPS |
+| HTTPS + WSS + mot de passe applicatif (sans Noise) | Mot de passe exposé si l'utilisateur passe un avertissement de certificat ; authentification à concevoir (défi-réponse, rejeu) |
+| Certificats clients TLS (mTLS) | Installation d'un certificat client sur chaque téléphone, peu commode ; aucun bénéfice sur la PSK avec une clé unique |
+| Certificat public (Let's Encrypt) | Exige un nom de domaine public et un défi DNS ; dépendance à Internet |
+| Commande et vidéo sur une même connexion | La vidéo retarde les `Ping` et `Stop` (blocage en tête de file TCP) |
+| WebRTC pour la vidéo | Pile énorme (DTLS, SRTP, ICE) ; hors de portée d'un serveur synchrone simple |
+| Client JavaScript seul (sans WASM) | Code protocolaire écrit deux fois (Rust et JS), Noise en JS à choisir et auditer |
+| Laisser Freenove actif en même temps (bail partagé) | Écarté par l'utilisateur : Freenove est suspendu dès qu'un client TRP est connecté |
+| Clés Noise par client (`IK`/`KK`) | Écarté par l'utilisateur pour la version 1 : une clé unique |
+| `require_heartbeat` global du cœur | Couperait le client Freenove quand il est actif |
+
+## Conséquences
+
+- ✅ **L1, L2, L8** : commande, télémétrie et vidéo réservées aux détenteurs de la PSK,
+  chiffrées, intègres, non rejouables ; code client servi en HTTPS.
+- ✅ **L3, L5** : risque résiduel en TRP ramené à **0,3 s** (page figée) et **1 s** (lien
+  perdu), sans toucher au `command_timeout` de 5 s du client Freenove.
+- ✅ **L4, L6, L7** : acquittements à deux niveaux, versions négociées, arrêt d'urgence et
+  reprise accessibles.
+- ✅ Freenove ne peut pas reprendre la main pendant une session TRP ni dans les 30 s qui
+  suivent sa fin.
+- ✅ Aucune installation sur le client : un navigateur suffit (PC, téléphone).
+- ⚠️ **Hors session TRP, Freenove reste non authentifié** (ports 5000 et 8000) ; le désactiver
+  (`remote.enabled = false`) quand le client navigateur suffit.
+- ⚠️ **Clé unique** : un appareil perdu impose de changer la clé pour tous ; quiconque connaît
+  la PSK a tous les droits.
+- ⚠️ **Certificat** : l'autorité `mkcert` doit être installée sur chaque appareil ; sur iOS,
+  il faut aussi l'activer dans les réglages. Sans elle, l'intégrité de la page n'est plus
+  garantie.
+- ⚠️ Chaîne de construction plus longue : cible `wasm32-unknown-unknown`, `wasm-bindgen`, pages
+  intégrées au binaire par `include_bytes!` (`scripts/package.sh`).
+- ⚠️ Nouvelles dépendances : `snow`, `postcard`, `rustls` (fournisseur `ring`, compilable par
+  `cross`), `tungstenite`, `httparse`, `getrandom`, `wasm-bindgen`.
+- ⚠️ `remote-web` traite poignées de main (2 s au plus) et fichiers statiques à la suite : un
+  client lent retarde le chargement de la page pour les autres (acceptable pour un ou deux
+  appareils).
+- ⚠️ Charge CPU du Zero 2 W (TLS + Noise + vidéo) à mesurer ; `max_frame_rate` est le levier.
+- ⚠️ Risque résiduel chiffré :
+
+  | Situation | Borne |
+  |---|---|
+  | TRP, déconnexion franche | ≈ 0,1 s |
+  | TRP, page figée ou onglet masqué, connexion vivante | 0,3 s (`drive_refresh`) |
+  | TRP, lien à demi ouvert (Wi-Fi coupé) | 1 s (`link_timeout`) |
+  | TRP, trame altérée ou rejouée | ≈ 0,1 s (session fermée → `LinkLost`) |
+  | TRP, thread de session mort (panique) | ≈ 0,1 s (`LinkLost` envoyé par le `Drop` de la garde) |
+  | TRP, thread de session bloqué sans panique | non borné par le lien en mode autonome ; mode manuel borné par `command_timeout` (5 s) |
+  | Freenove (inchangé, hors session TRP) | 5 s (`command_timeout`, ADR 0014) |
+
+## Plan de mise en œuvre
+
+1. ADR 0016 : `Request`, `RequestId`, `Rover::handle_request`, `RoverEvent::CommandOutcome` ;
+   canal de commandes en `Request` ; un `ChannelObserver` filtré par adaptateur.
+2. Crate `terrarover-trp` : types de fil, postcard, session Noise, machine d'états de session
+   (typestate `Handshaking` → `Negotiating` → `Established`) ; tests purs, compilation `wasm32`
+   vérifiée en CI.
+3. `remote::arbiter` (`RemoteArbiter` : états, caméra à compteur) et branchement dans les
+   serveurs Freenove.
+4. `remote::web` : TLS, HTTP minimal, fichiers statiques, montée en WebSocket, poignée de main
+   Noise et `Hello`, canal de remise des sessions.
+5. `remote::trp` : session de commande (délais de lien et homme mort sur `Clock` simulée,
+   acquittements, garde RAII, `takeover`), puis session vidéo.
+6. `terrarover keygen`, vérification des permissions, configuration, procédure `mkcert`.
+7. `terrarover-pilot-web` : page pilote (clavier, manette, joystick tactile, vidéo, état,
+   arrêt d'urgence toujours visible).
+8. Tests d'intégration client natif ↔ serveur avec le rover simulé (`terrarover-sim`).
+9. Documentation : `architecture.md` (§ 3, dont § 3.3 n° 11, § 7.2, § 9, § 10, § 12, § 14),
+   `config/terrarover.example.toml` (sections `[trp]` et `[trp.web]`, vérifié par un test),
+   table des threads de `runtime.rs`, `design-patterns.md` (typestate de session, State pour
+   `RemoteArbiter`, RAII pour `SessionGuard`), nouveau `protocole-trp.md`,
+   `deploiement.md` (certificat, clé).
