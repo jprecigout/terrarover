@@ -290,15 +290,17 @@ impl Tone {
 
 /// The TERRAROVER wordmark, 5 rows high: ("TERRA", "ROVER") per row, each
 /// letter 4 columns wide and separated by one column. Full blocks (U+2588)
-/// are one column wide in monospaced terminals, so the width is the
-/// character count; they need no colour support to read, and take the logo
-/// colours when colour is enabled. "ROVER" rows carry no trailing spaces.
+/// draw the strokes; the V narrows with half blocks (U+2590, U+258C) so that
+/// it does not read as a U. All of them are one column wide in monospaced
+/// terminals, so the width is the character count; they need no colour
+/// support to read, and take the logo colours when colour is enabled.
+/// "ROVER" rows carry no trailing spaces.
 const WORDMARK: [(&str, &str); 5] = [
     ("████ ████ ███  ███   ██ ", "███   ██  █  █ ████ ███"),
     (" ██  █    █  █ █  █ █  █", "█  █ █  █ █  █ █    █  █"),
-    (" ██  ███  ███  ███  ████", "███  █  █ █  █ ███  ███"),
+    (" ██  ███  ███  ███  ████", "███  █  █ ▐▌▐▌ ███  ███"),
     (" ██  █    █ █  █ █  █  █", "█ █  █  █  ██  █    █ █"),
-    (" ██  ████ █  █ █  █ █  █", "█  █  ██   ██  ████ █  █"),
+    (" ██  ████ █  █ █  █ █  █", "█  █  ██   ▐▌  ████ █  █"),
 ];
 
 /// Space between "TERRA" and "ROVER" in the wordmark.

@@ -58,9 +58,9 @@ vert, « Rover » en orange), avant le démarrage des threads et sans aucune tem
 ```text
        .-"""-.          ████ ████ ███  ███   ██   ███   ██  █  █ ████ ███
       / .-"-. \          ██  █    █  █ █  █ █  █  █  █ █  █ █  █ █    █  █
-         (o)             ██  ███  ███  ███  ████  ███  █  █ █  █ ███  ███
+         (o)             ██  ███  ███  ███  ████  ███  █  █ ▐▌▐▌ ███  ███
     ______|______        ██  █    █ █  █ █  █  █  █ █  █  █  ██  █    █ █
-   [|  o     o  |]       ██  ████ █  █ █  █ █  █  █  █  ██   ██  ████ █  █
+   [|  o     o  |]       ██  ████ █  █ █  █ █  █  █  █  ██   ▐▌  ████ █  █
    (O)---------(O)      Exploration and surveillance rover in Rust
                         v0.1.0 (520f762) · simulation
 ```
