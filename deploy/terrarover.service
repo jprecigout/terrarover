@@ -1,10 +1,10 @@
 # Unité systemd de TerraRover (ADR 0006, ADR 0007 couche 7).
 #
-# Installation sur le Pi :
-#   sudo install -m 755 terrarover /usr/local/bin/terrarover
-#   sudo install -D -m 644 config/terrarover.example.toml /etc/terrarover/terrarover.toml
-#   sudo install -m 644 deploy/terrarover.service /etc/systemd/system/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now terrarover
+# Installée dans /etc/systemd/system/ par deploy/install.sh (archive produite
+# par scripts/package.sh, envoyée par scripts/deploy.sh) : voir
+# docs/deploiement.md. Ne pas modifier ce fichier sur le Pi (il est remplacé à
+# chaque mise à jour) : surcharger avec `sudo systemctl edit terrarover`.
+# SupplementaryGroups= doit rester aligné sur DEVICE_GROUPS de install.sh.
 #
 # `terrarover stop` coupe toutes les sorties du PCA9685 (moteurs et servos)
 # par son propre descripteur I²C : avant le démarrage (état sûr après un

@@ -121,8 +121,14 @@ terrarover/
 ├── config/
 │   ├── terrarover.example.toml
 │   └── sim.toml
-├── deploy/
-│   └── terrarover.service  # unité systemd (ExecStartPre/ExecStopPost = terrarover stop)
+├── deploy/                 # copié dans l'archive de déploiement (docs/deploiement.md)
+│   ├── terrarover.service  # unité systemd (ExecStartPre/ExecStopPost = terrarover stop)
+│   ├── install.sh          # sur le Pi : installation et mise à jour idempotentes
+│   └── uninstall.sh        # sur le Pi : désinstallation (--purge)
+├── scripts/                # sur le PC
+│   ├── package.sh          # cross build + dist/terrarover-<version>-aarch64.tar.gz + SHA-256
+│   ├── deploy.sh           # package, scp, sudo ./install.sh par ssh
+│   └── test-install.sh     # tests des scripts sans Pi (fausses commandes système)
 ├── crates/
 │   ├── terrarover-core/
 │   │   ├── src/{lib.rs, units.rs, command.rs, state.rs, kinematics.rs, safety.rs,
@@ -151,7 +157,8 @@ terrarover/
 
 **État d'avancement** : les cinq crates de l'arborescence sont membres du workspace
 (`terrarover-core`, `terrarover-hardware`, `terrarover-remote`, `terrarover-sim`, `terrarover`) ;
-`config/terrarover.example.toml`, `config/sim.toml` et `deploy/terrarover.service` existent.
+`config/terrarover.example.toml`, `config/sim.toml`, `deploy/` (unité systemd, scripts
+d'installation) et `scripts/` (archive, déploiement, tests des scripts) existent.
 `Cross.toml` (ADR 0006) et `config/zero2w.toml` restent à écrire. Le profil `release` (ADR 0006,
 dont `panic = "unwind"`) est en place. Écarts d'implémentation : § 3.1 (matériel), § 3.2
 (réseau), § 3.3 (binaire).

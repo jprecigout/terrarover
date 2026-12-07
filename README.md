@@ -22,6 +22,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all
 cargo test --all --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
+scripts/test-install.sh   # scripts de déploiement : bash -n, shellcheck, tests sans Pi
 ```
 
 La simulation n'est pas compilée par défaut dans l'exécutable (feature `sim` du paquet
@@ -46,22 +47,32 @@ piloter la simulation depuis une autre machine, fournir une configuration avec
 
 ## Lancer sur le Raspberry Pi
 
-1. Compiler sur le PC (ADR 0006), **sans** la feature `sim` (la simulation n'est pas embarquée
-   dans l'exécutable du Pi) :
-   `cross build --release --target aarch64-unknown-linux-gnu -p terrarover`.
-2. Copier `target/aarch64-unknown-linux-gnu/release/terrarover` sur le Pi
-   (`/usr/local/bin/terrarover`).
-3. Créer `/etc/terrarover/terrarover.toml` à partir de
-   [`config/terrarover.example.toml`](config/terrarover.example.toml) : seule
-   `hardware.board.pcb_version` est obligatoire (`"V1"` ou `"V2"`, imprimée sur la carte).
-4. Essai manuel, **roues levées** : `terrarover run --config /etc/terrarover/terrarover.toml`,
-   puis `terrarover stop --config /etc/terrarover/terrarover.toml` (coupe toutes les sorties
-   du PCA9685).
-5. Service : créer l'utilisateur
-   (`sudo useradd -r -s /usr/sbin/nologin -G i2c,gpio,spi,video terrarover`), installer
-   [`deploy/terrarover.service`](deploy/terrarover.service) dans `/etc/systemd/system/`, puis
-   `sudo systemctl enable --now terrarover`. L'unité exécute `terrarover stop` avant le
-   démarrage et après tout arrêt.
+Prérequis : sur le PC, Docker et [`cross`](https://github.com/cross-rs/cross) (ADR 0006) ; sur le
+Pi, Raspberry Pi OS 64 bits (Bookworm) avec SSH. Procédure complète, mise à jour, désinstallation
+et dépannage : [docs/deploiement.md](docs/deploiement.md).
+
+```sh
+# Première installation : compile, copie, installe le service, active I²C/SPI et
+# désactive la console série (GPIO14) ; redémarrage du Pi nécessaire.
+scripts/deploy.sh --setup-interfaces pi@rover.local
+# Sur le Pi : régler hardware.board.pcb_version ("V1" ou "V2", imprimée sur la carte).
+sudoedit /etc/terrarover/terrarover.toml && sudo reboot
+
+# Mises à jour : la configuration existante n'est jamais écrasée.
+scripts/deploy.sh pi@rover.local
+```
+
+Le binaire est compilé **sans** la feature `sim`. L'unité systemd
+([`deploy/terrarover.service`](deploy/terrarover.service)) exécute `terrarover stop` (coupure
+de toutes les sorties du PCA9685) avant le démarrage et après tout arrêt. Premier essai **roues
+levées**. Les scripts se testent sans Pi : `scripts/test-install.sh`.
+
+Installation manuelle sans les scripts (résumé) : `cross build --release --target
+aarch64-unknown-linux-gnu -p terrarover`, copier le binaire dans `/usr/local/bin/`, créer
+`/etc/terrarover/terrarover.toml` à partir de
+[`config/terrarover.example.toml`](config/terrarover.example.toml), créer l'utilisateur
+(`sudo useradd -r -s /usr/sbin/nologin -U -G i2c,gpio,spi,video terrarover`), installer l'unité
+dans `/etc/systemd/system/` puis `sudo systemctl enable --now terrarover`.
 
 Journalisation : `log.level` dans la configuration, ou `RUST_LOG` (prioritaire), sur la sortie
 d'erreur (journal systemd).

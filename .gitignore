@@ -1,1 +1,3 @@
 /target/
+# Release archives (scripts/package.sh).
+/dist/
