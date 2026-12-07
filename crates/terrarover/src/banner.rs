@@ -1,8 +1,9 @@
 //! Start-up banner of the `terrarover` executable.
 //!
-//! A small rover with its radar mast, the TerraRover name in the colours of
-//! the logo (`docs/assets/logo/terrarover-banner.svg`: "Terra" green
-//! `#5FA872`, "Rover" orange `#F28C28`) and a version line
+//! A small rover with its radar mast and, next to it, the TERRAROVER name
+//! written in large block letters in the colours of the logo
+//! (`docs/assets/logo/terrarover-banner.svg`: "Terra" green `#5FA872`,
+//! "Rover" orange `#F28C28`), then the tagline and a version line
 //! `v<version> (<commit>) · <mode>`.
 //!
 //! Everything here is pure: the caller detects the stream and the
@@ -26,7 +27,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// or without `git` (e.g. inside the `cross` container).
 pub const COMMIT: Option<&str> = option_env!("TERRAROVER_GIT_COMMIT");
 
-/// Column where the text (name, tagline, version) starts, right of the art.
+/// Column where the text (wordmark, tagline, version) starts, right of the
+/// rover.
 const TEXT_COLUMN: usize = 24;
 
 /// What `terrarover run` drives: the real board or the simulated world.
@@ -217,30 +219,38 @@ impl Banner<'_> {
         }
     }
 
-    /// Art on the left, name / tagline / version on the right.
+    /// Rover on the left; on the right, the block-letter wordmark, then
+    /// the tagline (next to the wheels) and the version line (below them).
     fn render_art(&self, color: bool) -> String {
         let version_line = self.version_line();
-        // Text column, line by line: (segments, bold). Only the name is
-        // bold, as in the logo.
-        let text: [(&[Segment<'_>], bool); ART.len()] = [
-            (&[], false),
-            (&[], false),
-            (&[(Tone::Green, "Terra"), (Tone::Orange, "Rover")], true),
-            (&[(Tone::Text, TAGLINE)], false),
-            (&[(Tone::Text, &version_line)], false),
-            (&[], false),
-        ];
+        // Text column, line by line: the five wordmark rows ("Terra" green,
+        // "Rover" orange, as in the logo), the tagline, the version.
+        let mut text: Vec<Vec<Segment<'_>>> = WORDMARK
+            .iter()
+            .map(|&(terra, rover)| {
+                vec![
+                    (Tone::Green, terra),
+                    (Tone::Plain, WORDMARK_GAP),
+                    (Tone::Orange, rover),
+                ]
+            })
+            .collect();
+        text.push(vec![(Tone::Text, TAGLINE)]);
+        text.push(vec![(Tone::Text, version_line.as_str())]);
+
+        let rows = ART.len().max(text.len());
         let mut out = String::new();
-        for (art, (text, bold)) in ART.iter().zip(text) {
+        for row in 0..rows {
+            let art: &[Segment<'_>] = ART.get(row).copied().unwrap_or(&[]);
             let art_width: usize = art.iter().map(|(_, s)| s.chars().count()).sum();
-            push_segments(&mut out, art, color, false);
-            if !text.is_empty() {
+            push_segments(&mut out, art, color);
+            if let Some(text) = text.get(row) {
                 // Plain spaces: padding needs no colour.
                 out.extend(std::iter::repeat_n(
                     ' ',
                     TEXT_COLUMN.saturating_sub(art_width),
                 ));
-                push_segments(&mut out, text, color, bold);
+                push_segments(&mut out, text, color);
             }
             out.push('\n');
         }
@@ -278,13 +288,27 @@ impl Tone {
     }
 }
 
+/// The TERRAROVER wordmark, 5 rows high: ("TERRA", "ROVER") per row, each
+/// letter 4 columns wide and separated by one column. Full blocks (U+2588)
+/// are one column wide in monospaced terminals, so the width is the
+/// character count; they need no colour support to read, and take the logo
+/// colours when colour is enabled. "ROVER" rows carry no trailing spaces.
+const WORDMARK: [(&str, &str); 5] = [
+    ("████ ████ ███  ███   ██ ", "███   ██  █  █ ████ ███"),
+    (" ██  █    █  █ █  █ █  █", "█  █ █  █ █  █ █    █  █"),
+    (" ██  ███  ███  ███  ████", "███  █  █ █  █ ███  ███"),
+    (" ██  █    █ █  █ █  █  █", "█ █  █  █  ██  █    █ █"),
+    (" ██  ████ █  █ █  █ █  █", "█  █  ██   ██  ████ █  █"),
+];
+
+/// Space between "TERRA" and "ROVER" in the wordmark.
+const WORDMARK_GAP: &str = "  ";
+
 /// A run of text in one tone.
 type Segment<'a> = (Tone, &'a str);
 
-/// Resets every SGR attribute (colour and bold).
+/// Resets every SGR attribute (here, the colour).
 const RESET: &str = "\x1b[0m";
-/// Bold (SGR 1).
-const BOLD: &str = "\x1b[1m";
 
 /// The rover, mirroring the logo: radar waves above the mast, the camera
 /// eye, the deck, the body with its two lights, the wheels. Every line is
@@ -305,16 +329,13 @@ const ART: [&[Segment<'static>]; 6] = [
     &[(Tone::Plain, "   "), (Tone::Green, "(O)---------(O)")],
 ];
 
-/// Appends `segments`, each wrapped in its colour (and bold) when `color` is
-/// set; the attributes are reset after every coloured run so that nothing
-/// leaks into the following log lines.
-fn push_segments(out: &mut String, segments: &[Segment<'_>], color: bool, bold: bool) {
+/// Appends `segments`, each wrapped in its colour when `color` is set; the
+/// colour is reset after every coloured run so that nothing leaks into the
+/// following log lines.
+fn push_segments(out: &mut String, segments: &[Segment<'_>], color: bool) {
     for &(tone, text) in segments {
         match tone.sgr().filter(|_| color) {
             Some(sgr) => {
-                if bold {
-                    out.push_str(BOLD);
-                }
                 out.push_str(sgr);
                 out.push_str(text);
                 out.push_str(RESET);
@@ -437,6 +458,17 @@ mod tests {
     }
 
     #[test]
+    fn wordmark_letters_are_four_columns_wide() {
+        // 5 letters of 4 columns + 4 separators = 24 columns per word;
+        // "ROVER" rows may be shorter only by their trimmed trailing spaces.
+        for (terra, rover) in WORDMARK {
+            assert_eq!(terra.chars().count(), 24, "{terra:?}");
+            assert!(rover.chars().count() <= 24, "{rover:?}");
+            assert_eq!(rover, rover.trim_end(), "{rover:?}");
+        }
+    }
+
+    #[test]
     fn art_shows_name_and_version_line() {
         let banner = Banner {
             version: "0.1.0",
@@ -444,7 +476,13 @@ mod tests {
             mode: Some(RunMode::Simulation),
         };
         let text = banner.render(Presentation::Art { color: false });
-        assert!(text.contains("TerraRover"));
+        for (terra, rover) in WORDMARK {
+            assert!(
+                text.contains(&format!("{terra}{WORDMARK_GAP}{rover}")),
+                "{text}"
+            );
+        }
+        assert!(text.contains(TAGLINE), "{text}");
         assert!(text.contains("v0.1.0 (520f762) · simulation"), "{text}");
     }
 

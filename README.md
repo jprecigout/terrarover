@@ -52,16 +52,17 @@ piloter la simulation depuis une autre machine, fournir une configuration avec
 ### Bannière, version et couleurs
 
 Dans un terminal, `terrarover run` commence par afficher sur la sortie d'erreur la bannière du
-projet (couleurs du logo : « Terra » en vert, « Rover » en orange), avant le démarrage des
-threads et sans aucune temporisation :
+projet : le rover et le nom TERRAROVER en grandes lettres, aux couleurs du logo (« Terra » en
+vert, « Rover » en orange), avant le démarrage des threads et sans aucune temporisation :
 
 ```text
-       .-"""-.
-      / .-"-. \
-         (o)            TerraRover
-    ______|______       Exploration and surveillance rover in Rust
-   [|  o     o  |]      v0.1.0 (520f762) · simulation
-   (O)---------(O)
+       .-"""-.          ████ ████ ███  ███   ██   ███   ██  █  █ ████ ███
+      / .-"-. \          ██  █    █  █ █  █ █  █  █  █ █  █ █  █ █    █  █
+         (o)             ██  ███  ███  ███  ████  ███  █  █ █  █ ███  ███
+    ______|______        ██  █    █ █  █ █  █  █  █ █  █  █  ██  █    █ █
+   [|  o     o  |]       ██  ████ █  █ █  █ █  █  █  █  ██   ██  ████ █  █
+   (O)---------(O)      Exploration and surveillance rover in Rust
+                        v0.1.0 (520f762) · simulation
 ```
 
 - La ligne de version donne la version du paquet, le commit court (fourni à la compilation par
