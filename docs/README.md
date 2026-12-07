@@ -11,6 +11,7 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [architecture.md](architecture.md) | Vue d'ensemble hexagonale, crates, ports (signatures Rust), flux de données, machine d'états, arrêt sûr, concurrence, caméra, configuration, tests |
 | [design-patterns.md](design-patterns.md) | Patterns retenus (nom, module, raison, alternatives, diagramme) et patterns écartés |
 | [materiel.md](materiel.md) | Inventaire, brochage, adresses I²C, constantes électriques, points à confirmer — **fait foi pour le matériel** |
+| [protocole-freenove.md](protocole-freenove.md) | Protocole TCP du client Freenove (commandes `CMD_*`, télémétrie, vidéo), conversions, écarts et limites de sécurité |
 | [adr/](adr/) | Décisions d'architecture |
 
 ## Décisions d'architecture (ADR)
@@ -30,6 +31,7 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [0011](adr/0011-declenchement-watchdog.md) | Déclenchement du watchdog : `TripFlag` partagé et `Command::WatchdogTripped` | accepté |
 | [0012](adr/0012-indicateurs-possedes-par-observateur.md) | Buzzer et LED possédés par le seul `IndicatorObserver` | accepté |
 | [0013](adr/0013-frein-de-test-a-la-reprise.md) | Frein de test écrit par `handle_command` lors d'une reprise après panne (amende l'ADR 0011) | accepté |
+| [0014](adr/0014-detection-perte-de-lien-freenove.md) | Détection de la perte de lien du protocole Freenove : keepalive TCP, `idle_timeout`, réessais (amende les ADR 0007 et 0009) | proposé |
 
 Format d'un ADR : statut, date, **Contexte**, **Décision**, **Alternatives considérées**,
 **Conséquences**. Un ADR accepté n'est pas modifié : on le remplace par un nouvel ADR qui le

@@ -24,7 +24,7 @@ d'E/S est petit et fixe (1 client de commandes, 1 client vidéo).
   `Arc<dyn Camera>`, `Arc<dyn Clock>`.
 - Cadencement par échéances absolues (`next += period`) pour éviter la dérive ; un retard est
   journalisé et compté, jamais rattrapé en rafale.
-- Sockets bloquants avec `set_read_timeout` pour permettre l'arrêt propre et détecter la perte de lien.
+- Sockets bloquants avec `set_read_timeout` pour permettre l'arrêt propre et l'envoi de la télémétrie ; la détection de la perte de lien est décrite par l'ADR 0014 (déconnexion, keepalive TCP, `idle_timeout`).
 
 ## Alternatives considérées
 

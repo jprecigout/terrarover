@@ -3,6 +3,7 @@
 - **Statut** : proposé
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
+- **Amendé par** : ADR 0014 (détection de la perte de lien du protocole Freenove, couche 2)
 
 ## Contexte
 
@@ -27,6 +28,8 @@ Sept couches indépendantes, de la plus fine à la plus grossière :
 2. **Perte de lien** : l'adaptateur réseau émet `Command::LinkLost` à la déconnexion ou au
    timeout de lecture ; avec `require_heartbeat`, absence de tout message depuis `link_timeout`
    → `Idle`. S'applique aussi aux modes autonomes.
+   *Amendé par ADR 0014* : pour le protocole Freenove, la détection est la déconnexion ou
+   l'erreur d'E/S, le keepalive TCP et `remote.idle_timeout` (75 s), pas un timeout de lecture court.
 3. **Batterie critique** : tension filtrée (médiane glissante, pour ignorer les chutes dues aux
    appels de courant) sous le seuil pendant une durée de grâce → `Halted(BatteryCritical)` ;
    `Resume` exige seuil + hystérésis.

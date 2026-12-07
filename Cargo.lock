@@ -302,6 +302,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrarover-remote"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "terrarover-core",
+ "terrarover-sim",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "terrarover-sim"
 version = "0.1.0"
 dependencies = [

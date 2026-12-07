@@ -1,0 +1,21 @@
+[package]
+name = "terrarover-remote"
+description = "Network adapters of TerraRover: Freenove TCP protocol (commands on port 5000, video on port 8000)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+terrarover-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+# TCP keepalive delays of the client sockets (`freenove::keepalive`): the
+# standard library cannot set them; rustix does it without `unsafe`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+# Integration tests only (tests/): simulated camera.
+terrarover-sim.workspace = true

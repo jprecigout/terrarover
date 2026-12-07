@@ -3,6 +3,7 @@
 - **Statut** : proposé
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
+- **Amendé par** : ADR 0014 (détection de la perte de lien : `command_server` et Conséquences)
 
 ## Contexte
 
@@ -24,8 +25,11 @@ début permet d'essayer le rover sans écrire d'application.
     et encodage `encode_event(&RoverEvent) -> Option<String>` ; conversions d'unités à la
     frontière (duty ±4095 → `Speed`, angle Freenove 0–180 → `Angle` centré, numéro de mode →
     `ModeKind`) ;
+    *écart d'implémentation* : `parse_line` n'est plus publique (utilitaire de test) ; l'analyse passe par
+    `Session::handle_line` (état de connexion) et `parse_message`, voir `architecture.md` § 3.2 ;
   - `command_server` : un client à la fois, lecture avec timeout, `Command::LinkLost` à la
     déconnexion ; messages inconnus ou invalides journalisés et ignorés ;
+    *amendé par ADR 0014* (keepalive TCP, `idle_timeout`, réessai de `LinkLost` et `Stop`) ;
   - `video_server` : diffusion de `Camera::latest_frame()`.
 - Écoute sur le réseau local uniquement (adresse configurable) ; l'absence d'authentification
   est documentée comme limite.
@@ -46,8 +50,15 @@ début permet d'essayer le rover sans écrire d'application.
 - ✅ L'analyse du protocole est testable sans réseau.
 - ⚠️ Sécurité : quiconque sur le réseau local peut piloter le rover ; à restreindre (pare-feu,
   liaison sur une interface dédiée) et à corriger par le protocole maison.
-- ⚠️ Sans heartbeat Freenove, la sûreté repose sur la détection de déconnexion TCP et sur le
-  timeout de commande configurable (ADR 0007). Le comportement exact du client (répétition des
-  ordres pendant l'appui) est **à vérifier**.
-- ⚠️ La liste complète des commandes `CMD_*` et leurs paramètres sont à relever dans le code
-  Freenove lors de l'implémentation et consignés dans `docs/protocole-freenove.md`.
+- ⚠️ Sans heartbeat Freenove, la sûreté repose sur la détection de perte de lien et sur le
+  timeout de commande configurable (ADR 0007). Comportement du client **vérifié**
+  (`Client/Main.py`, [protocole-freenove.md](../protocole-freenove.md) § 6) : un seul
+  `CMD_MOTOR` à l'appui d'une touche, aucune répétition pendant l'appui, `CMD_MOTOR#0#0#0#0`
+  au relâchement, `CMD_POWER` toutes les 60 s. Conséquences tirées par l'ADR 0014 : pas de
+  timeout de lecture court, keepalive TCP et `idle_timeout` de 75 s ; avec `command_timeout` à
+  500 ms, une touche maintenue arrête le rover au bout de 0,5 s (valeur par défaut à trancher
+  par l'utilisateur).
+- ⚠️ Le client PC démarre en mode roues mecanum (`CMD_M_MOTOR`, traduit en `Stop`) : il faut le
+  basculer en roues classiques pour piloter le rover (protocole-freenove.md § 6).
+- ✅ La liste des commandes `CMD_*`, leurs paramètres et les écarts avec le serveur Python sont
+  relevés dans [protocole-freenove.md](../protocole-freenove.md).

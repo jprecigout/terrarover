@@ -1,12 +1,11 @@
 # TerraRover workspace (ADR 0002, ADR 0006).
 #
-# Only the hardware-independent crates are members for now; the hardware,
-# remote and binary crates will be added in later steps.
 [workspace]
 resolver = "3"
 members = [
     "crates/terrarover-core",
     "crates/terrarover-hardware",
+    "crates/terrarover-remote",
     "crates/terrarover-sim",
 ]
 
@@ -20,6 +19,7 @@ publish = false
 terrarover-core = { path = "crates/terrarover-core" }
 terrarover-sim = { path = "crates/terrarover-sim" }
 terrarover-hardware = { path = "crates/terrarover-hardware" }
+terrarover-remote = { path = "crates/terrarover-remote" }
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
