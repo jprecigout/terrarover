@@ -14,6 +14,7 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [deploiement.md](deploiement.md) | Compilation croisée, archive, installation et mise à jour sur le Pi (service systemd), désinstallation, tests des scripts, dépannage |
 | [protocole-freenove.md](protocole-freenove.md) | Protocole TCP du client Freenove (commandes `CMD_*`, télémétrie, vidéo), conversions, écarts et limites de sécurité |
 | [adr/](adr/) | Décisions d'architecture |
+| [assets/logo/](assets/logo/) | Logo : bannière du README (`terrarover-banner.svg`), icône (`terrarover-icon.svg`), version monochrome pour l'impression 3D (`terrarover-print.svg`) |
 
 ## Décisions d'architecture (ADR)
 

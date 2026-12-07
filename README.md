@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo/terrarover-banner.svg" alt="TerraRover — rover d'exploration et de surveillance en Rust" width="100%">
+</p>
+
 # TerraRover
 
 Voiture robot 4 roues motrices (kit Freenove « 4WD Smart Car Board for Raspberry Pi ») pilotée
