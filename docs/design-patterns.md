@@ -14,13 +14,13 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}`, `terrarover_remote::freenove::{protocol, command_server, video_server}` | Traduire un matériel ou un protocole vers un port. |
 | [Strategy](#3-strategy) | `terrarover_core::modes::{manual, obstacle, line, light}` | Un mode de conduite = un objet interchangeable. |
 | [Factory](#3-bis-factory-fabrique-simple) | `terrarover_core::modes::create` | Un `ModeKind` → la stratégie configurée. |
-| [State](#4-state) | `terrarover_core::state` | Cycle de vie du rover par `enum` et transition pure. |
+| [State](#4-state) | `terrarover_core::state`, `terrarover_remote::arbiter::RemoteArbiter` | Cycle de vie du rover par `enum` et transition pure ; protocole autorisé à piloter. |
 | [Command](#5-command) | `terrarover_core::command` | Les ordres sont des données. |
 | [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer`, `terrarover::observers` | Diffuser les événements sans couplage. |
 | [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
 | [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}`, `terrarover_trp::{wire::{Permille, HeadDegrees, VersionRange}, crypto::Psk}` | Unités, grandeurs matérielles et identifiants typés. |
-| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
+| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk`, `terrarover_remote::{camera::CameraUse, arbiter::TrpLease}` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 | [Typestate](#12-typestate-session-trp) | `terrarover_trp::session` | Une session TRP ne peut envoyer d'ordre qu'après poignée de main et `Hello`. |
 
@@ -250,6 +250,25 @@ stateDiagram-v2
     Active --> ShuttingDown : Shutdown
     Halted --> ShuttingDown : Shutdown
     ShuttingDown --> [*]
+```
+
+- **Seconde machine d'états** : `terrarover_remote::arbiter::RemoteArbiter` (ADR 0015 § 7),
+  `FreenoveOpen` → `TrpActive` (tant qu'un `TrpLease` existe) → `Resuming { until }` →
+  `FreenoveOpen`. Un `enum` privé
+  derrière un `Mutex`, partagé par les serveurs Freenove et l'adaptateur TRP (`Arc` injecté par
+  le runtime) ; `Resuming` redevient `FreenoveOpen` à la lecture une fois le délai écoulé
+  (horloge `Clock` injectée, testée avec une horloge manuelle). `with_freenove` exécute la mise
+  en file d'une commande Freenove sous le verrou : l'ordre « commande Freenove, puis `Stop` de
+  la session TRP » est garanti. Ce n'est pas un Mediator (écarté) : l'arbitre ne relaie rien,
+  il répond « Freenove peut-il piloter ? ».
+
+```mermaid
+stateDiagram-v2
+    [*] --> FreenoveOpen
+    FreenoveOpen --> TrpActive : enter_trp
+    TrpActive --> Resuming : TrpLease détruit
+    Resuming --> TrpActive : enter_trp
+    Resuming --> FreenoveOpen : resume_delay écoulé
 ```
 
 ## 5. Command
@@ -498,6 +517,12 @@ flowchart LR
 ## 10. RAII
 
 - **Où** :
+  - `TrpLease` (`terrarover_remote::arbiter`, implémenté) : rendu par `RemoteArbiter::enter_trp` à
+    la session de commande TRP ; son `Drop`, même lors d'une panique du thread de session, lance
+    le délai de reprise : Freenove ne peut pas rester suspendu indéfiniment ;
+  - `CameraUse` (`terrarover_remote::camera`, implémenté) : un utilisateur d'une `SharedCamera` ;
+    son `Drop` décrémente le compteur et arrête la caméra s'il était le dernier, ce qui évite
+    qu'un serveur vidéo Freenove fermé par l'arbitre arrête la caméra de la session vidéo TRP ;
   - `impl Drop for Psk` (`terrarover_trp::crypto`, implémenté) : libérer = **effacer le
     secret**. Les 32 octets de la clé pré-partagée sont remis à zéro par `zeroize` (écritures
     volatiles, que l'optimiseur ne peut pas supprimer comme écritures mortes) ; la copie

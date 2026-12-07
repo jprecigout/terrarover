@@ -30,6 +30,7 @@
 use std::fmt::Display;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
@@ -42,6 +43,7 @@ use super::protocol::{LineBuffer, Session};
 use super::{
     RemoteError, ServerHandle, bind_listener, is_timeout, prepare_stream, reject_extra_clients,
 };
+use crate::arbiter::RemoteArbiter;
 
 /// Thread name, also used in log records.
 const NAME: &str = "remote-cmd";
@@ -100,6 +102,8 @@ pub struct FreenoveRemoteServer {
     listener: TcpListener,
     local_addr: SocketAddr,
     config: CommandServerConfig,
+    /// Suspends the server while a TRP session is open (ADR 0015 § 7).
+    arbiter: Arc<RemoteArbiter>,
 }
 
 impl FreenoveRemoteServer {
@@ -116,7 +120,17 @@ impl FreenoveRemoteServer {
             listener,
             local_addr,
             config,
+            arbiter: Arc::default(),
         })
+    }
+
+    /// Shares `arbiter` with the TRP adapter: while a TRP session is open
+    /// (and during the resume delay), clients are closed or refused and no
+    /// command is forwarded. Without it, the server is always open.
+    #[must_use]
+    pub fn with_arbiter(mut self, arbiter: Arc<RemoteArbiter>) -> Self {
+        self.arbiter = arbiter;
+        self
     }
 
     /// Address actually bound.
@@ -150,9 +164,22 @@ impl FreenoveRemoteServer {
         tracing::info!(address = %self.local_addr, "command server listening");
         while !stop.load(Ordering::SeqCst) {
             match self.listener.accept() {
+                Ok((stream, peer)) if !self.arbiter.freenove_allowed() => {
+                    tracing::info!(%peer, "client refused: a TRP session drives the rover");
+                    drop(stream);
+                }
                 Ok((stream, peer)) => {
                     self.serve(stream, peer, commands, events, stop);
-                    send_reliably(commands, Command::LinkLost, stop, self.config.poll_interval);
+                    // Gated: if the client was closed because a TRP session
+                    // opened, the TRP adapter has queued its own `Stop` and a
+                    // late `LinkLost` would brake the browser's rover.
+                    send_reliably(
+                        commands,
+                        &self.arbiter,
+                        Command::LinkLost,
+                        stop,
+                        self.config.poll_interval,
+                    );
                 }
                 Err(error) if is_timeout(&error) => {
                     // No client: keep the event queue fresh so that a new
@@ -193,6 +220,10 @@ impl FreenoveRemoteServer {
 
         while !stop.load(Ordering::SeqCst) {
             reject_extra_clients(&self.listener, NAME);
+            if !self.arbiter.freenove_allowed() {
+                tracing::info!(%peer, "client closed: a TRP session drives the rover");
+                return;
+            }
             match stream.read(&mut buffer) {
                 Ok(0) => {
                     tracing::info!(%peer, "client disconnected");
@@ -204,10 +235,13 @@ impl FreenoveRemoteServer {
                         forward_line(
                             line,
                             &mut session,
-                            commands,
+                            Gate {
+                                commands,
+                                arbiter: &self.arbiter,
+                                stop,
+                                retry: config.poll_interval,
+                            },
                             peer,
-                            stop,
-                            config.poll_interval,
                         );
                     });
                 }
@@ -267,17 +301,25 @@ fn configure_client(
     Ok(())
 }
 
+/// Where a command goes: the command queue, behind the arbiter.
+#[derive(Clone, Copy)]
+struct Gate<'a> {
+    commands: &'a SyncSender<Request>,
+    arbiter: &'a RemoteArbiter,
+    stop: &'a AtomicBool,
+    retry: Duration,
+}
+
 /// Parses one line and forwards the resulting command, if any.
 ///
 /// Ordinary commands are dropped when the queue is full; a
 /// [`Command::Stop`] is retried every `retry` (see [`send_reliably`]).
+/// Nothing is forwarded while a TRP session drives the rover.
 fn forward_line(
     line: Result<&str, super::ProtocolError>,
     session: &mut Session,
-    commands: &SyncSender<Request>,
+    gate: Gate<'_>,
     peer: SocketAddr,
-    stop: &AtomicBool,
-    retry: Duration,
 ) {
     let command = match line.and_then(|text| session.handle_line(text)) {
         Ok(Some(command)) => command,
@@ -289,34 +331,48 @@ fn forward_line(
     };
     tracing::debug!(%peer, ?command, "command received");
     if command == Command::Stop {
-        send_reliably(commands, command, stop, retry);
+        send_reliably(gate.commands, gate.arbiter, command, gate.stop, gate.retry);
         return;
     }
     // Freenove never waits for an outcome: anonymous request (ADR 0016).
-    match commands.try_send(command.into()) {
-        Ok(()) => {}
-        Err(TrySendError::Full(request)) => {
+    // Queued under the arbiter lock (see `RemoteArbiter::with_freenove`).
+    match gate
+        .arbiter
+        .with_freenove(|| gate.commands.try_send(command.into()))
+    {
+        Some(Ok(())) => {}
+        Some(Err(TrySendError::Full(request))) => {
             tracing::warn!(command = ?request.command, "command queue full, command dropped");
         }
-        Err(TrySendError::Disconnected(_)) => {
+        Some(Err(TrySendError::Disconnected(_))) => {
             tracing::warn!("control loop gone, command dropped");
         }
+        None => tracing::info!("command dropped: a TRP session drives the rover"),
     }
 }
 
 /// Sends a command that stops the rover ([`Command::LinkLost`],
 /// [`Command::Stop`]), retrying every `retry` while the queue is full:
 /// unlike an ordinary command it must not be lost. Gives up only if the
-/// control loop is gone or a stop of the server is requested.
+/// control loop is gone, a stop of the server is requested, or a TRP session
+/// took over (it has queued its own `Stop`). Each attempt runs under the
+/// arbiter lock; the lock is released while waiting.
 fn send_reliably(
     commands: &SyncSender<Request>,
+    arbiter: &RemoteArbiter,
     command: Command,
     stop: &AtomicBool,
     retry: Duration,
 ) {
+    // Kept for the log: the request itself moves into each attempt.
+    let wanted = command.clone();
     let mut request = Request::from(command);
     loop {
-        match commands.try_send(request) {
+        let Some(result) = arbiter.with_freenove(|| commands.try_send(request)) else {
+            tracing::info!(command = ?wanted, "not sent: a TRP session drives the rover");
+            return;
+        };
+        match result {
             Ok(()) | Err(TrySendError::Disconnected(_)) => return,
             Err(TrySendError::Full(returned)) => {
                 if stop.load(Ordering::SeqCst) {
@@ -411,7 +467,13 @@ mod tests {
             let second = rx.recv().unwrap().command;
             (first, second)
         });
-        send_reliably(&tx, Command::LinkLost, &stop, Duration::from_millis(1));
+        send_reliably(
+            &tx,
+            &RemoteArbiter::default(),
+            Command::LinkLost,
+            &stop,
+            Duration::from_millis(1),
+        );
         assert_eq!(consumer.join().unwrap(), (Command::Stop, Command::LinkLost));
     }
 
@@ -421,6 +483,7 @@ mod tests {
         tx.try_send(Command::Stop.into()).unwrap();
         send_reliably(
             &tx,
+            &RemoteArbiter::default(),
             Command::LinkLost,
             &AtomicBool::new(true),
             Duration::from_millis(1),
@@ -428,6 +491,7 @@ mod tests {
         drop(rx);
         send_reliably(
             &tx,
+            &RemoteArbiter::default(),
             Command::LinkLost,
             &AtomicBool::new(false),
             Duration::from_millis(1),
@@ -441,9 +505,25 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let stop = AtomicBool::new(false);
         let retry = Duration::from_millis(1);
-        forward_line(Ok("CMD_NOPE"), &mut session, &tx, peer, &stop, retry);
-        forward_line(Ok("CMD_POWER"), &mut session, &tx, peer, &stop, retry);
-        forward_line(Ok("CMD_BUZZER#1"), &mut session, &tx, peer, &stop, retry);
+        let arbiter = RemoteArbiter::default();
+        forward_line(
+            Ok("CMD_NOPE"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
+        forward_line(
+            Ok("CMD_POWER"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
+        forward_line(
+            Ok("CMD_BUZZER#1"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
         assert_eq!(
             rx.try_iter()
                 .map(|request| request.command)
@@ -459,8 +539,19 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let stop = AtomicBool::new(false);
         let retry = Duration::from_millis(1);
-        forward_line(Ok("CMD_BUZZER#1"), &mut session, &tx, peer, &stop, retry);
-        forward_line(Ok("CMD_BUZZER#0"), &mut session, &tx, peer, &stop, retry);
+        let arbiter = RemoteArbiter::default();
+        forward_line(
+            Ok("CMD_BUZZER#1"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
+        forward_line(
+            Ok("CMD_BUZZER#0"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
         assert_eq!(
             rx.try_iter()
                 .map(|request| request.command)
@@ -484,14 +575,91 @@ mod tests {
         forward_line(
             Ok("CMD_MOTOR#0#0#0#0"),
             &mut session,
-            &tx,
+            gate(
+                &tx,
+                &RemoteArbiter::default(),
+                &stop,
+                Duration::from_millis(1),
+            ),
             peer,
-            &stop,
-            Duration::from_millis(1),
         );
         assert_eq!(
             consumer.join().unwrap(),
             [Command::SetBuzzer(true), Command::Stop]
+        );
+    }
+
+    fn gate<'a>(
+        commands: &'a SyncSender<Request>,
+        arbiter: &'a RemoteArbiter,
+        stop: &'a AtomicBool,
+        retry: Duration,
+    ) -> Gate<'a> {
+        Gate {
+            commands,
+            arbiter,
+            stop,
+            retry,
+        }
+    }
+
+    /// Arbiter suspended by a TRP session, as long as the lease is held.
+    fn trp_arbiter() -> (Arc<RemoteArbiter>, crate::arbiter::TrpLease) {
+        let arbiter = Arc::new(RemoteArbiter::default());
+        let lease = arbiter.enter_trp();
+        (arbiter, lease)
+    }
+
+    #[test]
+    fn nothing_is_forwarded_while_trp_drives() {
+        let (tx, rx) = sync_channel(4);
+        let mut session = Session::new();
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let stop = AtomicBool::new(false);
+        let (arbiter, _lease) = trp_arbiter();
+        let retry = Duration::from_millis(1);
+        forward_line(
+            Ok("CMD_BUZZER#1"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
+        // A key release (`Stop`) and the end of the link (`LinkLost`) are
+        // not sent either: the TRP adapter queued its own `Stop`, and a late
+        // Freenove `Stop` or `LinkLost` would brake the browser's rover.
+        forward_line(
+            Ok("CMD_MOTOR#0#0#0#0"),
+            &mut session,
+            gate(&tx, &arbiter, &stop, retry),
+            peer,
+        );
+        send_reliably(&tx, &arbiter, Command::LinkLost, &stop, retry);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reliable_send_gives_up_when_trp_takes_over_while_retrying() {
+        let (tx, rx) = sync_channel::<Request>(1);
+        tx.try_send(Command::SetBuzzer(true).into()).unwrap();
+        let arbiter = Arc::new(RemoteArbiter::default());
+        let taker = Arc::clone(&arbiter);
+        // The lease is returned (kept alive) until the end of the test.
+        let switch = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            taker.enter_trp()
+        });
+        // Retries while the queue is full, then gives up once TRP drives.
+        send_reliably(
+            &tx,
+            &arbiter,
+            Command::Stop,
+            &AtomicBool::new(false),
+            Duration::from_millis(1),
+        );
+        let _lease = switch.join().unwrap();
+        assert_eq!(
+            rx.try_iter().map(|r| r.command).collect::<Vec<_>>(),
+            [Command::SetBuzzer(true)]
         );
     }
 }

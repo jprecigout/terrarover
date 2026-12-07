@@ -15,6 +15,11 @@ garde la pose de la tête entre deux `CMD_SERVO`, qui ne déplacent qu'un servo 
 volontairement pas de fonction d'analyse sans état rendant une `Command`, qui recentrerait
 l'autre axe à chaque message. `parse_message` (sens d'une ligne, sans état) reste disponible.
 
+Coexistence avec le protocole TRP (ADR 0015 § 7) : pendant une session TRP authentifiée, puis
+`remote.resume_delay` (30 s) après sa fin, les deux serveurs Freenove sont **suspendus** par
+`RemoteArbiter` : clients fermés, nouvelles connexions refusées, aucune commande transmise (ni
+`Stop` ni `LinkLost`, la session TRP ayant mis en file son propre `Stop`).
+
 ## 1. Vue d'ensemble
 
 | Canal | Port | Sens | Format |

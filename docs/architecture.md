@@ -215,6 +215,7 @@ serveur Python).
 | 7 | `video_server` diffuse `latest_frame()` | Démarre la caméra à la connexion du client vidéo et l'arrête à sa déconnexion (`VideoServerConfig::capture`) ; détection de déconnexion par lecture avec délai | Comme le serveur Python : `rpicam-vid` ne consomme du CPU que si quelqu'un regarde |
 | 8 | — | `ServerHandle` (RAII) : arrêt par drapeau relu au moins à chaque intervalle de scrutation, `join` borné par le délai d'écriture ; threads réseau à pile de 256 Kio | Aucun thread ne bloque l'arrêt indéfiniment (ADR 0003) |
 | 9 | Nom `FreenoveRemoteServer` dans `remote::freenove` | Type défini dans `freenove::command_server`, réexporté par `freenove` et à la racine du crate | Un module par serveur, comme l'arborescence |
+| 10 | — (ADR 0015 § 7, § 8) | `remote::arbiter` : `RemoteArbiter` (Freenove suspendu pendant une session TRP et `remote.resume_delay` après) partagé par les deux serveurs Freenove (`with_arbiter`) ; chaque commande Freenove est mise en file **sous le verrou de l'arbitre** (`with_freenove`), `Stop` et `LinkLost` compris (abandonnés dès qu'une session TRP a la main) ; clients fermés et nouvelles connexions refusées tant que Freenove est suspendu. `remote::camera::SharedCamera` : caméra à compteur d'utilisateurs (`CameraUse`, RAII), démarrée par le premier, arrêtée par le dernier ; `VideoServer::bind` prend un `Arc<SharedCamera>` ; la session de commande TRP tiendra un `TrpLease` (RAII) : Freenove ne peut pas rester suspendu après la fin ou la panique de la session | Une commande Freenove ne peut pas passer après le `Stop` de la session TRP ; un `LinkLost` Freenove tardif ne freine pas le rover piloté au navigateur ; la caméra n'est pas arrêtée sous les pieds de la vidéo TRP |
 
 ### 3.3 Écarts d'implémentation du binaire `terrarover`
 
@@ -223,7 +224,7 @@ serveur Python).
 | 1 | `src/{main.rs, config.rs, runtime.rs, observers.rs}` | En plus `src/lib.rs` (le paquet est bibliothèque + exécutable) et `src/sim.rs` ; `main.rs` ne garde que la ligne de commande, la composition matérielle et `stop` | Les tests d'intégration (`tests/`) ne peuvent importer qu'une bibliothèque |
 | 2 | Exemple TOML du § 12 (`[board]`, `[control]`, clés `_ms`, `_us`…) | Sections `[rover.*]` (`RoverConfig`), `[hardware.*]` (`HardwareConfig`), `[remote]`, `[runtime]`, `[log]` ; clés = noms des champs `serde`, durées en chaînes `"500ms"`, clés inconnues refusées partout | Décision du § 12 : pas de couche de traduction. Fichier de référence : `config/terrarover.example.toml`, vérifié par un test (chargé et égal aux valeurs par défaut) |
 | 3 | `[control] loop_watchdog_timeout_ms` | `[runtime] loop_watchdog_timeout`, avec `supervisor_period`, `shutdown_timeout`, `command_queue`, `event_queue` | Le watchdog et les files sont des notions du runtime, absentes de `RoverConfig` |
-| 4 | `[remote] command_port`, `video_port` | `command_address`, `video_address` (`SocketAddr`, `0.0.0.0:5000` et `0.0.0.0:8000` par défaut), `video_enabled`, `idle_timeout`, `keepalive_idle`, `keepalive_interval`, `keepalive_count`, `write_timeout`, `max_line_bytes`, `max_frame_rate` | Adresse d'écoute configurable (ADR 0009) ; réglages du § 3.2 et de l'ADR 0014 |
+| 4 | `[remote] command_port`, `video_port` | `command_address`, `video_address` (`SocketAddr`, `0.0.0.0:5000` et `0.0.0.0:8000` par défaut), `video_enabled`, `idle_timeout`, `keepalive_idle`, `keepalive_interval`, `keepalive_count`, `write_timeout`, `max_line_bytes`, `max_frame_rate`, `resume_delay` | Adresse d'écoute configurable (ADR 0009) ; réglages du § 3.2 et des ADR 0014 et 0015 |
 | 5 | `[hardware]` obligatoire | Section facultative dans le fichier ; exigée par `run` sans `--sim` ; `stop` dont la configuration est illisible, invalide ou sans `[hardware]` coupe quand même avec le bus et l'adresse de référence (`/dev/i2c-1`, `0x40`) puis sort en erreur (filet de la couche 7 indépendant d'une faute de frappe) ; `run --sim` sans `--config` prend les valeurs par défaut, mais écoute sur `127.0.0.1` (ports 5000 et 8000) au lieu de `0.0.0.0` | Un même format pour la simulation (`config/sim.toml`) et le rover |
 | 6 | Thread `main` : signaux | `SignalHandler` (signal-hook, `Signals::pending`) scruté par le thread principal toutes les 100 ms ; pas de thread dédié | Un thread de moins ; un signal reçu pendant le démarrage n'est pas perdu (installé avant les threads) |
 | 7 | `join` de tous les threads | Attente de la fin de la boucle de contrôle bornée par `runtime.shutdown_timeout` (2 s) ; au-delà, coupure immédiate, erreur, thread abandonné ; puis superviseur et serveurs arrêtés et joints | Une boucle bloquée ne doit pas empêcher le processus de sortir (systemd enchaîne alors `ExecStopPost`) |
@@ -275,8 +276,10 @@ serveur Python).
 | `EventRecorder` | `sim::observer` | Observateur de test qui enregistre tous les `RoverEvent`. |
 | `protocol` | `remote::freenove::protocol` | Analyse et encodage purs des lignes `CMD_*` (`parse_message`, `encode_event`), `Session` (tête et abonnements d'une connexion, `Session::handle_line`), `LineBuffer` (découpage borné). Voir [protocole-freenove.md](protocole-freenove.md). |
 | `FreenoveRemoteServer` | `remote::freenove::command_server` | Serveur TCP de commandes (1 client), traduction `CMD_*` ↔ `Command`/`RoverEvent`, signale la perte de lien (déconnexion, erreur d'E/S, keepalive TCP, `idle_timeout` ; `LinkLost` et `Stop` réessayés, ADR 0014). |
-| `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo ; démarre et arrête la caméra avec le client. |
+| `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo ; utilise la caméra partagée (`SharedCamera`) le temps du client ; fermé pendant une session TRP. |
 | `ServerHandle` | `remote::freenove` | Thread d'un serveur ; arrêt par drapeau et `join` (aussi au `Drop`). |
+| `RemoteArbiter`, `TrpLease` | `remote::arbiter` | Machine d'états (pattern State) `FreenoveOpen` → `TrpActive` → `Resuming` : quel protocole peut piloter ; `enter_trp` rend un `TrpLease` (RAII) dont la destruction, même par panique, lance le délai de reprise ; partagée par les serveurs (`Arc`, injectée par le runtime). |
+| `SharedCamera`, `CameraUse` | `remote::camera` | Caméra partagée par les serveurs vidéo : démarrée au premier utilisateur, arrêtée au dernier (RAII). |
 | `Runtime` | `terrarover::runtime` | Construit le `Rover`, démarre les threads (contrôle, superviseur, réseau), canaux bornés, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)` ; arrêt ordonné ; `cut_all()` à sa destruction. |
 | `Supervisor` | `terrarover::runtime` | Surveille le battement ; au déclenchement : lève le `TripFlag`, `cut_all()`, envoie `Command::WatchdogTripped`, puis répète `cut_all()` à chaque période tant que le drapeau est levé. |
 | `SignalHandler` | `terrarover::runtime` | Transforme SIGINT/SIGTERM en `Command::Shutdown` (via `Runtime::run_until_signal`). |
@@ -1376,7 +1379,7 @@ sequenceDiagram
     Note over RV: Idle → Active(Manual), commande horodatée
     RT->>RV: tick() → set_wheels
     Note over CL,RS: le client se tait ou se déconnecte
-    RS->>CH: Command::LinkLost (fin de connexion, erreur d'E/S, keepalive TCP / TCP_USER_TIMEOUT ≈ 5 s ou silence > remote.idle_timeout)
+    RS->>CH: Command::LinkLost (fin de connexion, erreur d'E/S, keepalive TCP / TCP_USER_TIMEOUT ≈ 5 s ou silence > remote.idle_timeout), sauf si une session TRP a la main (ADR 0015 § 7)
     RT->>RV: handle_request(LinkLost)
     RV->>RV: Active → Idle, brake()
 ```
@@ -1674,8 +1677,8 @@ Modèle synchrone à threads (ADR 0003) :
 | `main` | Construction, signaux (`SignalHandler`, scruté toutes les 100 ms), arrêt ordonné, `join` | événementielle | envoie `Shutdown` |
 | `control` | Possède `Rover` ; vide le canal, `tick()`, battement | 50 ms, échéances absolues (pas de dérive) | `Receiver<Request>` ; observateurs |
 | `supervisor` | `LoopWatchdog` sur le battement ; coupure répétée tant que le drapeau est levé | 50 ms | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Request>` (`WatchdogTripped`) |
-| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Request>` ; `Receiver<RoverEvent>` |
-| `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<dyn Camera>` |
+| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Request>` ; `Receiver<RoverEvent>` ; `Arc<RemoteArbiter>` (suspendu pendant une session TRP) |
+| `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<SharedCamera>` (caméra partagée avec la vidéo TRP) ; `Arc<RemoteArbiter>` |
 | `camera-reader` | Lecture de `rpicam-vid` (stdout), découpage JPEG | fps caméra | emplacement unique « dernière image » |
 | processus `rpicam-vid` | Capture et encodage MJPEG | 15 fps | tube stdout |
 | `sim-clock` (`run --sim` seulement) | Fait suivre le temps réel à la `ManualClock` du monde simulé | 2 ms | `Arc<ManualClock>` |
@@ -1782,7 +1785,8 @@ nom ; valeurs Freenove par défaut, seul `board.pcb_version` est obligatoire) : 
 
 Sections du binaire (`terrarover::config`) : `remote` (`enabled`, `command_address`,
 `video_enabled`, `video_address`, `idle_timeout`, `keepalive_idle` (2 s, `"0s"` désactive), `keepalive_interval` (1 s),
-`keepalive_count` (3, validés aux limites du noyau), `write_timeout`, `max_line_bytes`, `max_frame_rate`), `runtime` (`loop_watchdog_timeout`, 250 ms, supérieur à
+`keepalive_count` (3, validés aux limites du noyau), `write_timeout`, `max_line_bytes`, `max_frame_rate`,
+`resume_delay` (30 s, fermeture de Freenove après une session TRP, ADR 0015 § 7)), `runtime` (`loop_watchdog_timeout`, 250 ms, supérieur à
 `rover.control.period` ; `supervisor_period`, 50 ms ; `shutdown_timeout`, 2 s ;
 `command_queue`, `event_queue`, 64) et `log` (`level`, filtre `tracing-subscriber`).
 

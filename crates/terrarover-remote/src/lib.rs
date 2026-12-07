@@ -14,6 +14,8 @@
 //! | [`freenove::protocol`] | Pure parsing and encoding of the `CMD_*` text lines, unit conversions, bounded line splitter |
 //! | [`freenove::command_server`] | [`FreenoveRemoteServer`]: TCP command server (port 5000) |
 //! | [`freenove::video_server`] | [`VideoServer`]: length-prefixed JPEG stream (port 8000) |
+//! | [`arbiter`] | [`RemoteArbiter`]: Freenove suspended while a TRP session holds a [`TrpLease`] (ADR 0015 § 7) |
+//! | [`camera`] | [`SharedCamera`]: camera shared by the video servers, [`CameraUse`] (ADR 0015 § 8) |
 //!
 //! Every server runs on its own thread with blocking sockets and short
 //! timeouts (ADR 0003): it never blocks the control loop (bounded channels,
@@ -23,6 +25,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod arbiter;
+pub mod camera;
 pub mod freenove;
 
+pub use arbiter::{Pilot, RemoteArbiter, TrpLease};
+pub use camera::{CameraUse, SharedCamera};
 pub use freenove::{FreenoveRemoteServer, RemoteError, ServerHandle, VideoServer};

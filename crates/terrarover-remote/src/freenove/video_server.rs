@@ -7,7 +7,10 @@
 //!
 //! One thread (`remote-video`, ADR 0003) serves one client at a time. Like the
 //! reference server, the camera is started when a client connects and stopped
-//! when it leaves, so that `rpicam-vid` only runs while somebody watches.
+//! when it leaves, so that `rpicam-vid` only runs while somebody watches; the
+//! camera is a [`SharedCamera`], so it keeps running if the TRP video session
+//! still uses it. While a TRP session is open, the client is closed and new
+//! ones are refused ([`RemoteArbiter`], ADR 0015 § 7).
 //! Frames are polled with [`Camera::latest_frame`] (never blocking), sent at
 //! most at `max_frame_rate`, and a frame is never sent twice (its
 //! [`Frame::sequence`](terrarover_core::ports::Frame::sequence) is compared
@@ -20,7 +23,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use terrarover_core::ports::{Camera, CameraSettings};
+use terrarover_core::ports::CameraSettings;
+
+use crate::arbiter::RemoteArbiter;
+use crate::camera::SharedCamera;
 
 use super::{
     RemoteError, ServerHandle, bind_listener, is_timeout, prepare_stream, reject_extra_clients,
@@ -58,12 +64,15 @@ impl Default for VideoServerConfig {
 
 /// Streams the latest camera frame to the Freenove client.
 ///
-/// Adapter pattern: turns the [`Camera`] port into the Freenove video stream.
+/// Adapter pattern: turns the `Camera` port (through a [`SharedCamera`]) into
+/// the Freenove video stream.
 pub struct VideoServer {
     listener: TcpListener,
     local_addr: SocketAddr,
-    camera: Arc<dyn Camera>,
+    camera: Arc<SharedCamera>,
     config: VideoServerConfig,
+    /// Suspends the server while a TRP session is open.
+    arbiter: Arc<RemoteArbiter>,
 }
 
 impl std::fmt::Debug for VideoServer {
@@ -84,7 +93,7 @@ impl VideoServer {
     /// [`RemoteError::Socket`] if the socket cannot be configured.
     pub fn bind(
         address: impl Display,
-        camera: Arc<dyn Camera>,
+        camera: Arc<SharedCamera>,
         config: VideoServerConfig,
     ) -> Result<Self, RemoteError> {
         let listener = bind_listener(&address.to_string())?;
@@ -94,7 +103,17 @@ impl VideoServer {
             local_addr,
             camera,
             config,
+            arbiter: Arc::default(),
         })
+    }
+
+    /// Shares `arbiter` with the TRP adapter: while a TRP session is open
+    /// (and during the resume delay), the client is closed and new ones are
+    /// refused. Without it, the server is always open.
+    #[must_use]
+    pub fn with_arbiter(mut self, arbiter: Arc<RemoteArbiter>) -> Self {
+        self.arbiter = arbiter;
+        self
     }
 
     /// Address actually bound.
@@ -117,6 +136,10 @@ impl VideoServer {
         tracing::info!(address = %self.local_addr, "video server listening");
         while !stop.load(Ordering::SeqCst) {
             match self.listener.accept() {
+                Ok((stream, peer)) if !self.arbiter.freenove_allowed() => {
+                    tracing::info!(%peer, "video client refused: a TRP session is open");
+                    drop(stream);
+                }
                 Ok((stream, peer)) => self.serve(stream, peer, stop),
                 Err(error) if is_timeout(&error) => std::thread::sleep(self.config.poll_interval),
                 Err(error) => {
@@ -136,19 +159,20 @@ impl VideoServer {
             tracing::warn!(%peer, %error, "cannot configure video socket");
             return;
         }
-        if let Some(settings) = &self.config.capture {
-            if let Err(error) = self.camera.start(settings) {
-                tracing::warn!(%peer, %error, "camera start failed, closing the video client");
-                return;
-            }
-        }
+        // Held while streaming; dropping it stops the camera if nobody else
+        // (the TRP video session) uses it.
+        let _camera_use = match &self.config.capture {
+            Some(settings) => match self.camera.acquire(settings) {
+                Ok(camera_use) => Some(camera_use),
+                Err(error) => {
+                    tracing::warn!(%peer, %error, "camera start failed, closing the video client");
+                    return;
+                }
+            },
+            None => None,
+        };
         tracing::info!(%peer, "video client connected");
         self.stream_frames(&mut stream, peer, stop);
-        if self.config.capture.is_some() {
-            if let Err(error) = self.camera.stop() {
-                tracing::warn!(%error, "camera stop failed");
-            }
-        }
     }
 
     fn stream_frames(&self, stream: &mut TcpStream, peer: SocketAddr, stop: &AtomicBool) {
@@ -160,6 +184,10 @@ impl VideoServer {
 
         while !stop.load(Ordering::SeqCst) {
             reject_extra_clients(&self.listener, NAME);
+            if !self.arbiter.freenove_allowed() {
+                tracing::info!(%peer, "video client closed: a TRP session is open");
+                return;
+            }
             let now = Instant::now();
             if now >= next_frame {
                 // Fixed cadence; after a slow write, restart from now

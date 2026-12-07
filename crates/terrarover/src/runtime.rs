@@ -5,8 +5,8 @@
 //! | caller (`main`) | start, signals ([`SignalHandler`]), ordered shutdown, `join` | sends `Shutdown` |
 //! | `control` | sole owner of the [`Rover`]: drains the commands, `tick()`, heartbeat, every 50 ms on absolute deadlines | `Receiver<Request>`, observers |
 //! | `supervisor` | [`Supervisor`]: loop watchdog, repeated cut-off while the [`TripFlag`] is raised | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Request>` |
-//! | `remote-cmd` | Freenove command server | `SyncSender<Request>`, `Receiver<RoverEvent>` |
-//! | `remote-video` | Freenove video server | `Arc<dyn Camera>` |
+//! | `remote-cmd` | Freenove command server | `SyncSender<Request>`, `Receiver<RoverEvent>`, `Arc<RemoteArbiter>` (suspended while a TRP session drives) |
+//! | `remote-video` | Freenove video server | `Arc<SharedCamera>` (camera shared with the TRP video session), `Arc<RemoteArbiter>` |
 //!
 //! Every queue is bounded (`sync_channel`) and every producer uses
 //! `try_send`, so the control loop never waits for the network. The command
@@ -39,8 +39,8 @@ use terrarover_core::ports::{Camera, CameraSettings, Clock, EmergencyStop};
 use terrarover_core::safety::{Heartbeat, LoopWatchdog, TripFlag};
 use terrarover_core::state::{HaltReason, RoverState};
 use terrarover_core::{Rover, RoverPorts};
-use terrarover_remote::ServerHandle;
 use terrarover_remote::freenove::{FreenoveRemoteServer, VideoServer, VideoServerConfig};
+use terrarover_remote::{RemoteArbiter, ServerHandle, SharedCamera};
 
 use crate::config::Config;
 use crate::observers::{ChannelObserver, LogObserver};
@@ -130,6 +130,12 @@ impl Runtime {
 
         let (commands, command_rx) = sync_channel(config.runtime.command_queue);
         let mut dropped_events = None;
+        // Shared by the Freenove servers and, later, the TRP adapter
+        // (ADR 0015 § 7): one decides which protocol may drive.
+        let arbiter = Arc::new(RemoteArbiter::new(
+            Arc::clone(&clock),
+            config.remote.resume_delay,
+        ));
         let remote = if config.remote.enabled {
             let (event_tx, event_rx) = sync_channel(config.runtime.event_queue);
             let relay = ChannelObserver::new(event_tx);
@@ -140,7 +146,8 @@ impl Runtime {
             let server = FreenoveRemoteServer::bind(
                 config.remote.command_address,
                 config.remote.command_server(period),
-            )?;
+            )?
+            .with_arbiter(Arc::clone(&arbiter));
             Some(server.spawn(commands.clone(), event_rx)?)
         } else {
             None
@@ -152,14 +159,15 @@ impl Runtime {
             (Some(camera), true) => {
                 let server = VideoServer::bind(
                     config.remote.video_address,
-                    Arc::clone(camera),
+                    Arc::new(SharedCamera::new(Arc::clone(camera))),
                     VideoServerConfig {
                         max_frame_rate: config.remote.max_frame_rate,
                         poll_interval: period,
                         write_timeout: config.remote.write_timeout,
                         capture: Some(parts.capture.clone()),
                     },
-                )?;
+                )?
+                .with_arbiter(Arc::clone(&arbiter));
                 Some(server.spawn()?)
             }
             _ => None,

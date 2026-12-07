@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use terrarover_core::ports::{Camera, CameraSettings, Frame, PixelFormat, PortError};
 use terrarover_core::units::Timestamp;
 use terrarover_remote::freenove::{VideoServer, VideoServerConfig};
+use terrarover_remote::{RemoteArbiter, SharedCamera};
 use terrarover_sim::SimWorld;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -19,6 +20,10 @@ fn config() -> VideoServerConfig {
         poll_interval: Duration::from_millis(10),
         ..VideoServerConfig::default()
     }
+}
+
+fn shared(camera: Arc<impl Camera + 'static>) -> Arc<SharedCamera> {
+    Arc::new(SharedCamera::new(camera))
 }
 
 fn connect(server: &terrarover_remote::ServerHandle) -> TcpStream {
@@ -48,7 +53,7 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 fn simulated_camera_frames_are_length_prefixed() {
     let world = SimWorld::builder().build();
     let camera = world.camera();
-    let server = VideoServer::bind("127.0.0.1:0", camera.clone(), config())
+    let server = VideoServer::bind("127.0.0.1:0", shared(camera.clone()), config())
         .unwrap()
         .spawn()
         .unwrap();
@@ -108,7 +113,7 @@ impl Camera for StillCamera {
 fn the_same_frame_is_never_sent_twice() {
     let camera = Arc::new(StillCamera::default());
     camera.show(1, b"first");
-    let server = VideoServer::bind("127.0.0.1:0", camera.clone(), config())
+    let server = VideoServer::bind("127.0.0.1:0", shared(camera.clone()), config())
         .unwrap()
         .spawn()
         .unwrap();
@@ -131,7 +136,7 @@ fn frame_rate_is_capped() {
     let world = SimWorld::builder().build();
     let server = VideoServer::bind(
         "127.0.0.1:0",
-        world.camera(),
+        shared(world.camera()),
         VideoServerConfig {
             max_frame_rate: 20,
             ..config()
@@ -157,7 +162,7 @@ fn camera_left_alone_without_capture_settings() {
     camera.show(7, b"x");
     let server = VideoServer::bind(
         "127.0.0.1:0",
-        camera.clone(),
+        shared(camera.clone()),
         VideoServerConfig {
             capture: None,
             ..config()
@@ -179,7 +184,7 @@ fn camera_left_alone_without_capture_settings() {
 #[test]
 fn stop_is_prompt_while_streaming() {
     let world = SimWorld::builder().build();
-    let server = VideoServer::bind("127.0.0.1:0", world.camera(), config())
+    let server = VideoServer::bind("127.0.0.1:0", shared(world.camera()), config())
         .unwrap()
         .spawn()
         .unwrap();
@@ -188,4 +193,38 @@ fn stop_is_prompt_while_streaming() {
     let started = Instant::now();
     server.join().unwrap();
     assert!(started.elapsed() < TIMEOUT);
+}
+
+#[test]
+fn trp_session_closes_the_client_but_keeps_the_shared_camera() {
+    let world = SimWorld::builder().build();
+    let camera = world.camera();
+    let shared_camera = shared(camera.clone());
+    let arbiter = Arc::new(RemoteArbiter::default());
+    let server = VideoServer::bind("127.0.0.1:0", Arc::clone(&shared_camera), config())
+        .unwrap()
+        .with_arbiter(Arc::clone(&arbiter))
+        .spawn()
+        .unwrap();
+    let mut client = connect(&server);
+    read_frame(&mut client);
+
+    // The TRP video session also uses the camera, then the TRP session opens.
+    let trp_use = shared_camera.acquire(&CameraSettings::default()).unwrap();
+    let _lease = arbiter.enter_trp();
+    let mut rest = Vec::new();
+    // The Freenove client is closed (end of stream, maybe after a last
+    // frame); a read timeout would fail the `unwrap`.
+    client.read_to_end(&mut rest).unwrap();
+    wait_until(|| shared_camera.user_count() == 1);
+    assert!(camera.is_running(), "the TRP session still watches");
+
+    // New Freenove clients are refused while TRP is active.
+    let mut refused = connect(&server);
+    let mut nothing = Vec::new();
+    // Closed at once (end of stream), not a read timeout.
+    assert_eq!(refused.read_to_end(&mut nothing).unwrap(), 0);
+
+    drop(trp_use);
+    assert!(!camera.is_running());
 }
