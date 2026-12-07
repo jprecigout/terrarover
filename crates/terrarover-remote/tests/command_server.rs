@@ -6,13 +6,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use std::sync::Arc;
 use terrarover_core::command::{Command, DriveCommand, ModeKind, Request};
 use terrarover_core::event::{RoverEvent, Telemetry};
 use terrarover_core::ports::WheelSpeeds;
 use terrarover_core::state::RoverState;
 use terrarover_core::units::{Distance, Speed, Timestamp, Voltage};
-
 use terrarover_remote::freenove::{CommandServerConfig, FreenoveRemoteServer};
 use terrarover_remote::{RemoteArbiter, ServerHandle};
 use terrarover_sim::ManualClock;
