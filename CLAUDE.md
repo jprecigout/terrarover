@@ -50,7 +50,10 @@ Avant toute revue, ces commandes passent sans erreur ni avertissement :
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all
+cargo test --all --all-features
 ```
+
+La seconde commande de test exécute aussi les tests derrière des features non activées par défaut (notamment `sim` du binaire `terrarover`).
 
 Le formatage est fait exclusivement par `rustfmt` (configuration dans `rustfmt.toml`).
 
