@@ -4,7 +4,7 @@
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 - **Amendé par** : ADR 0014 (détection de la perte de lien : `command_server` et Conséquences)
-- **Complété par** : ADR 0015 (protocole maison TRP, proposé) ; ADR 0016 (corrélation des commandes, proposé : lève « sans modification du cœur » pour ce seul point)
+- **Complété par** : ADR 0015 (protocole maison TRP) ; ADR 0016 (corrélation des commandes : lève « sans modification du cœur » pour ce seul point)
 
 ## Contexte
 

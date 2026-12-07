@@ -1,6 +1,6 @@
 # ADR 0016 — Corrélation des commandes et de leur résultat dans le cœur
 
-- **Statut** : proposé (modification du cœur acceptée par l'utilisateur, 2026-12-07)
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect, utilisateur
 - **Amende** : ADR 0009 (« sans modification du cœur ») pour ce seul point

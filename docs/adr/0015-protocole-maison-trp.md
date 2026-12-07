@@ -1,7 +1,7 @@
 # ADR 0015 — Protocole maison TRP (TerraRover Protocol) pour un client navigateur
 
-- **Statut** : proposé (options tranchées par l'utilisateur le 2026-12-07, voir « Décisions de
-  l'utilisateur »)
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07 ; options tranchées dans
+  « Décisions de l'utilisateur »)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect, utilisateur
 - **Complète** : ADR 0009 (« un protocole maison sera un second adaptateur »), ADR 0014
