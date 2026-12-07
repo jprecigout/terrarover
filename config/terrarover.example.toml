@@ -1,0 +1,192 @@
+# Configuration de référence de TerraRover (docs/architecture.md § 12).
+#
+# Toutes les valeurs ci-dessous sont les valeurs par défaut : chaque clé peut
+# être omise, sauf `hardware.board.pcb_version` (non détectable par logiciel,
+# docs/materiel.md § 5). Un test vérifie que ce fichier se charge et contient
+# exactement les valeurs par défaut.
+#
+# Copier vers /etc/terrarover/terrarover.toml, puis n'y garder que les clés
+# modifiées. Les clés sont les noms des champs Rust (serde), sans couche de
+# traduction. Les durées sont des chaînes « entier + unité » (ns, us, ms, s),
+# ex. "500ms", "2s", "10us" ; un nombre sans unité est refusé. Une clé inconnue
+# (faute de frappe) est refusée au chargement.
+# Unités : vitesses en rapport normalisé -1.0..=1.0 (ADR 0010), angles en
+# degrés relatifs au centre mécanique, distances en mm, tensions en mV.
+
+# ---------------------------------------------------------------------------
+# Comportement du cœur (terrarover_core::RoverConfig)
+# ---------------------------------------------------------------------------
+
+[rover.control]
+period = "50ms"                                      # cycle de contrôle (20 Hz)
+telemetry_period = "500ms"                           # intervalle minimal entre deux télémétries
+
+[rover.safety]
+command_timeout = "500ms"                            # Manual : arrêt sans Drive frais
+# Le client Freenove n'envoie qu'un ordre à l'appui d'une touche et un arrêt au
+# relâchement (docs/protocole-freenove.md) : avec 500 ms, une touche maintenue
+# s'arrête au bout de 0,5 s. Augmenter (ex. 5 s) pour ce client ; la perte de
+# lien TCP reste détectée.
+link_timeout = "2s"                                  # si require_heartbeat
+require_heartbeat = false                            # le client Freenove n'a pas de heartbeat
+max_speed = 0.8                                      # puissance maximale par roue
+full_scale_ramp = "500ms"                            # rampe 0 → pleine puissance
+max_consecutive_sensor_errors = 3                    # au-delà : Halted(Fault)
+
+[rover.battery]
+period = "1s"                                        # lecture de la batterie
+warning = 6800                                       # mV, alerte (à ajuster au pack)
+critical = 6400                                      # mV, arrêt après critical_grace
+hysteresis = 200                                     # mV au-dessus du seuil pour Resume
+critical_grace = "3s"
+
+[rover.head]                                         # limites logicielles de la tête (°)
+pan_min = -80.0
+pan_max = 80.0
+tilt_min = -20.0
+tilt_max = 70.0
+
+[rover.modes.obstacle]
+scan_angle = 60.0                                    # positions du balayage : ±60°
+settle_time = "200ms"                                # stabilisation par position
+cruise_speed = 0.15
+turn_speed = 0.35
+reverse_speed = 0.35
+avoid_distance = 300                                 # mm
+side_distance = 200                                  # mm
+reverse_distance = 100                               # mm
+
+[rover.modes.line]
+forward_speed = 0.2
+turn_inner = -0.37
+turn_outer = 0.61
+sharp_inner = -0.49
+sharp_outer = 0.98
+line_lost_timeout = "500ms"
+
+[rover.modes.light]
+turn_speed = 0.3
+dead_band = 150                                      # mV entre les deux capteurs
+
+# ---------------------------------------------------------------------------
+# Matériel (terrarover_hardware::HardwareConfig) ; ignoré avec `run --sim`
+# ---------------------------------------------------------------------------
+
+[hardware.board]
+pcb_version = "V1"               # OBLIGATOIRE : "V1" ou "V2", imprimé sur la carte
+connect_version = "V2"           # seule la v2 (LED sur SPI) est prise en charge
+i2c_bus = "/dev/i2c-1"
+gpio_chip = "/dev/gpiochip0"
+spi_device = "/dev/spidev0.0"
+
+[hardware.pwm]                   # PCA9685
+address = 64                     # 0x40
+frequency = 50                   # Hz, commun aux moteurs et aux servos
+
+[hardware.motors]                # canaux PCA9685 (avant, arrière) de chaque moteur
+front_left = { forward = 1, backward = 0 }
+rear_left = { forward = 2, backward = 3 }
+front_right = { forward = 7, backward = 6 }
+rear_right = { forward = 5, backward = 4 }
+
+[hardware.servos.pan]            # servo 0 (section complète ou absente)
+channel = 8
+center_pulse = 1389              # µs : 2500 − int((90 + 10) / 0.09), à confirmer
+inverted = true
+min_angle = -80.0
+max_angle = 80.0
+min_pulse = 500
+max_pulse = 2500
+microseconds_per_degree = 11.111111
+
+[hardware.servos.tilt]           # servo 1
+channel = 9
+center_pulse = 1611              # µs : 500 + int((90 + 10) / 0.09), à confirmer
+inverted = false
+min_angle = -20.0
+max_angle = 70.0
+min_pulse = 500
+max_pulse = 2500
+microseconds_per_degree = 11.111111
+
+[hardware.analog]                # ADS7830
+address = 72                     # 0x48
+left_light = 0
+right_light = 1
+battery = 2
+max_read_attempts = 5
+
+[hardware.ultrasonic]            # HC-SR04
+trigger_line = 27
+echo_line = 22
+
+[hardware.ultrasonic.timing]
+max_range = 3000                                     # mm
+min_interval = "60ms"                                # entre deux déclenchements
+trigger_pulse = "10us"                               # 10 µs
+echo_start_timeout = "5ms"                           # à mesurer sur cible
+speed_of_sound_mm_per_s = 343000
+
+[hardware.line]                  # suivi de ligne IR : gauche, centre, droite
+lines = [14, 15, 23]
+active_low = false               # polarité à confirmer
+samples = 3                      # vote majoritaire
+
+[hardware.buzzer]
+enabled = true
+line = 17
+active_high = true
+
+[hardware.leds]                  # WS2812 sur SPI
+enabled = true
+count = 8
+order = "Grb"
+spi_speed_hz = 6400000
+
+[hardware.camera]                # processus rpicam-vid (MJPEG)
+enabled = true
+program = "rpicam-vid"
+width = 400
+height = 300
+frames_per_second = 15
+horizontal_flip = false
+vertical_flip = false
+stop_grace = "500ms"
+restart_backoff_initial = "500ms"
+restart_backoff_max = "10s"
+max_frame_bytes = 1048576
+
+# ---------------------------------------------------------------------------
+# Télécommande Freenove (docs/protocole-freenove.md)
+# ---------------------------------------------------------------------------
+
+[remote]
+enabled = true
+command_address = "0.0.0.0:5000" # aucune authentification : réseau de confiance uniquement
+video_enabled = true
+video_address = "0.0.0.0:8000"
+idle_timeout = "75s"                                 # client muet → perte de lien ; "0s" = désactivé
+write_timeout = "1s"
+# Keepalive TCP du client de commande : une connexion à demi ouverte (Wi-Fi
+# coupé sans fermeture TCP) est détectée en idle + interval × count (5 s) au
+# lieu d'attendre idle_timeout. Secondes entières (arrondi au-dessus) ;
+# keepalive_idle = "0s" désactive. Linux uniquement, sans effet ailleurs.
+keepalive_idle = "2s"
+keepalive_interval = "1s"
+keepalive_count = 3
+max_line_bytes = 1024
+max_frame_rate = 30
+
+# ---------------------------------------------------------------------------
+# Threads (docs/architecture.md § 10) et journalisation
+# ---------------------------------------------------------------------------
+
+[runtime]
+loop_watchdog_timeout = "250ms"                      # 5 cycles (ADR 0011)
+supervisor_period = "50ms"
+shutdown_timeout = "2s"
+command_queue = 64
+event_queue = 64
+
+[log]
+level = "info"                   # filtre tracing ; RUST_LOG est prioritaire

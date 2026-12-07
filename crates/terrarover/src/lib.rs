@@ -1,0 +1,27 @@
+//! Composition root of TerraRover (ADR 0002).
+//!
+//! The `terrarover` binary reads the configuration, builds the adapters
+//! (Linux hardware, or simulation with `--sim`), wires them to the
+//! [`Rover`](terrarover_core::Rover) and runs the threads of
+//! `docs/architecture.md` § 10. This library part holds everything except
+//! the command line, so that the integration tests (`tests/`) can run the
+//! whole runtime in simulation.
+//!
+//! | Module | Content |
+//! |---|---|
+//! | [`config`] | TOML configuration file ([`config::Config`]) |
+//! | [`runtime`] | Threads, channels, [`runtime::Supervisor`], [`runtime::SignalHandler`], ordered shutdown |
+//! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] |
+//! | `sim` | Simulated composition and real-time clock pump (feature `sim`) |
+//!
+//! `anyhow` is used here and only here (`CLAUDE.md`): errors are reported to
+//! the operator, never matched on.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+pub mod config;
+pub mod observers;
+pub mod runtime;
+#[cfg(feature = "sim")]
+pub mod sim;

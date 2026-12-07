@@ -7,6 +7,7 @@ members = [
     "crates/terrarover-hardware",
     "crates/terrarover-remote",
     "crates/terrarover-sim",
+    "crates/terrarover",
 ]
 
 [workspace.package]
@@ -18,7 +19,8 @@ publish = false
 [workspace.dependencies]
 terrarover-core = { path = "crates/terrarover-core" }
 terrarover-sim = { path = "crates/terrarover-sim" }
-terrarover-hardware = { path = "crates/terrarover-hardware" }
+# Without its default `linux` feature: the binary enables it on Linux targets only.
+terrarover-hardware = { path = "crates/terrarover-hardware", default-features = false }
 terrarover-remote = { path = "crates/terrarover-remote" }
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
@@ -29,6 +31,12 @@ embedded-hal-mock = { version = "0.11.1", default-features = false, features = [
 linux-embedded-hal = { version = "0.5.0", default-features = false, features = ["i2c", "spi"] }
 gpiocdev = "0.8.0"
 rustix = { version = "1.1", default-features = false, features = ["std", "process"] }
+# Composition root only (`terrarover` binary, ADR 0002).
+anyhow = "1.0.100"
+toml = { version = "1.0", default-features = false, features = ["parse", "serde", "std"] }
+lexopt = "0.3.1"
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+tracing-subscriber = { version = "0.3.20", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 
 # Release profile decided in ADR 0006. `panic = "unwind"` is mandatory: the
 # safe-stop chain relies on `Drop` running during a panic (ADR 0007).

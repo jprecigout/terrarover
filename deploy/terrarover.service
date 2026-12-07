@@ -1,0 +1,44 @@
+# Unité systemd de TerraRover (ADR 0006, ADR 0007 couche 7).
+#
+# Installation sur le Pi :
+#   sudo install -m 755 terrarover /usr/local/bin/terrarover
+#   sudo install -D -m 644 config/terrarover.example.toml /etc/terrarover/terrarover.toml
+#   sudo install -m 644 deploy/terrarover.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now terrarover
+#
+# `terrarover stop` coupe toutes les sorties du PCA9685 (moteurs et servos)
+# par son propre descripteur I²C : avant le démarrage (état sûr après un
+# redémarrage par le watchdog matériel, le PCA9685 gardant ses sorties) et
+# après tout arrêt, y compris SIGKILL, plantage ou OOM.
+
+[Unit]
+Description=TerraRover robot car
+After=network-online.target
+Wants=network-online.target
+# Limite de fréquence des redémarrages automatiques.
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/terrarover stop --config /etc/terrarover/terrarover.toml
+ExecStart=/usr/local/bin/terrarover run --config /etc/terrarover/terrarover.toml
+ExecStopPost=/usr/local/bin/terrarover stop --config /etc/terrarover/terrarover.toml
+# SIGTERM → Command::Shutdown → arrêt ordonné (runtime.shutdown_timeout = 2 s) ;
+# SIGKILL au-delà, puis ExecStopPost.
+KillSignal=SIGTERM
+TimeoutStopSec=5
+Restart=on-failure
+RestartSec=2
+# Accès à /dev/i2c-1, /dev/gpiochip0, /dev/spidev0.0 et à la caméra sans root.
+User=terrarover
+Group=terrarover
+SupplementaryGroups=i2c gpio spi video
+# Durcissement : le programme n'écrit nulle part sur le disque.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

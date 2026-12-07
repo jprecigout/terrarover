@@ -86,13 +86,13 @@ flowchart BT
     CORE -.->|"dev-dependency, tests/ uniquement"| SIM
 ```
 
-| Crate | Type | Responsabilité unique | Dépendances externes prévues |
+| Crate | Type | Responsabilité unique | Dépendances externes |
 |---|---|---|---|
 | `terrarover-core` | lib | Règles métier : unités, ports, commandes, machine d'états, modes de conduite, sûreté logique, événements. Aucune E/S. | `thiserror`, `tracing` (façade seule) ; `serde` derrière la feature `serde` |
 | `terrarover-hardware` | lib | Adaptateurs Linux des ports : pilotes de puces génériques sur `embedded-hal` (PCA9685, ADS7830), GPIO (HC-SR04, IR, buzzer), SPI (WS2812), caméra (`rpicam-vid`), arrêt d'urgence, `HardwareBuilder`. | `embedded-hal` 1.0, `linux-embedded-hal` 0.5 (I²C, SPI), `gpiocdev` 0.8, `rustix` 1.1 (signaux au processus caméra, sans `unsafe`), `thiserror`, `tracing` ; `serde` derrière la feature du même nom ; dev : `embedded-hal-mock` 0.11. Pas d'`embedded-hal-bus` : voir § 3.1 |
 | `terrarover-sim` | lib | Équivalents simulés de chaque port, horloge manuelle, monde 2D (`SimWorld`) avec obstacles et ligne, injection de pannes. | `thiserror` |
-| `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent`. | `thiserror`, `tracing` |
-| `terrarover` | bin | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml`, `tracing-subscriber`, `signal-hook`, `lexopt` |
+| `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent`. | `thiserror`, `tracing` ; dev : `terrarover-sim` |
+| `terrarover` | bin (+ lib pour les tests) | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml` 1, `tracing-subscriber` 0.3, `signal-hook` 0.4, `lexopt` 0.3 ; `linux-embedded-hal` (sous-commande `stop`, cibles Linux) ; `terrarover-sim` derrière la feature `sim` (**non** activée par défaut, ADR 0002 règle 5 : `--features sim`) |
 
 Justification détaillée et alternatives : ADR 0002. Points saillants :
 
@@ -140,16 +140,21 @@ terrarover/
 │   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs,
 │   │            observer.rs}
 │   ├── terrarover-remote/
-│   │   └── src/{lib.rs, freenove/{protocol.rs, command_server.rs, video_server.rs}}
+│   │   ├── src/{lib.rs, freenove/{mod.rs, protocol.rs, command_server.rs, video_server.rs}}
+│   │   └── tests/{command_server.rs, video_server.rs}   # TCP sur 127.0.0.1, port 0
 │   └── terrarover/
-│       └── src/{main.rs, config.rs, runtime.rs, observers.rs}
+│       ├── src/{main.rs, lib.rs, config.rs, runtime.rs, observers.rs, sim.rs}
+│       └── tests/{runtime_sim.rs, cli.rs}               # runtime complet simulé, exécutable
+├── README.md               # lancer en simulation et sur le Pi
 └── docs/
 ```
 
-**État d'avancement** : le workspace contient `terrarover-core`, `terrarover-hardware` et
-`terrarover-sim` (membres déclarés dans le `Cargo.toml` racine) ; `terrarover-remote` et le
-binaire `terrarover` seront ajoutés aux étapes suivantes. Le profil `release` (ADR 0006, dont
-`panic = "unwind"`) est déjà en place.
+**État d'avancement** : les cinq crates de l'arborescence sont membres du workspace
+(`terrarover-core`, `terrarover-hardware`, `terrarover-remote`, `terrarover-sim`, `terrarover`) ;
+`config/terrarover.example.toml`, `config/sim.toml` et `deploy/terrarover.service` existent.
+`Cross.toml` (ADR 0006) et `config/zero2w.toml` restent à écrire. Le profil `release` (ADR 0006,
+dont `panic = "unwind"`) est en place. Écarts d'implémentation : § 3.1 (matériel), § 3.2
+(réseau), § 3.3 (binaire).
 
 ### 3.1 Écarts d'implémentation de `terrarover-hardware` (validés)
 
@@ -174,10 +179,49 @@ conséquence) :
 | 13 | — | `PcaServo` n'a **pas** de `Drop` qui relâche le servo | Une tête qui garde sa position est sans danger ; relâchée, elle retomberait sous son poids. `Rover::shutdown` centre puis relâche la tête ; l'arrêt d'urgence coupe toutes les sorties |
 | 14 | — | Attentes de fronts de l'ultrason bornées par une échéance unique ; purge des fronts en attente limitée à 64 | Une ligne d'écho bruitée ne peut pas bloquer le cycle de contrôle au-delà du timeout |
 
-Compilation croisée : `cargo check --target aarch64-unknown-linux-gnu` n'a pas pu être exécuté
-dans l'environnement de développement (téléchargement de la bibliothèque standard de la cible
-refusé par le proxy réseau) ; à faire avec `cross` (ADR 0006). Aucune dépendance de
-`terrarover-hardware` n'a de code C à compiler (crates `libc`, `nix`, `rustix` purement Rust).
+Compilation croisée : `cargo check --target aarch64-unknown-linux-gnu --workspace` n'a pas pu
+être exécuté dans l'environnement de développement (téléchargement de la bibliothèque standard
+de la cible refusé par le proxy réseau, constaté à nouveau à l'étape du binaire) ; à faire avec
+`cross` (ADR 0006). Aucune dépendance du workspace n'a de code C à compiler (pas de `cc` ni de
+`pkg-config` dans `cargo tree --target aarch64-unknown-linux-gnu`).
+
+### 3.2 Écarts d'implémentation de `terrarover-remote`
+
+Écarts entre la conception (ADR 0009, § 4, § 7.2, § 10) et le code ; le protocole relevé est
+détaillé dans [protocole-freenove.md](protocole-freenove.md) (§ 7 pour les écarts avec le
+serveur Python).
+
+| # | Conception | Implémentation | Raison |
+|---|---|---|---|
+| 1 | `parse_line(&str) -> Result<Option<Command>, ProtocolError>` pur | **Retirée de l'API publique** (simple utilitaire de test) au profit de `Session::handle_line` (`Session` : état d'une connexion, position de la tête, abonnements) ; `parse_message` (rend un `Message` : commande, servo, demande de télémétrie) reste pure | `CMD_SERVO` ne déplace qu'un servo alors que `Command::PointHead` porte les deux axes : une analyse sans état devrait inventer l'autre axe (le centrer), ce qui ferait sauter la tête ; les demandes de télémétrie (`CMD_POWER`, `CMD_SONIC`…) ne sont pas des `Command` |
+| 2 | `encode_event(&RoverEvent) -> Option<String>` | Conservée (tous les rapports) ; le serveur utilise `Session::encode_event`, qui n'envoie que les rapports demandés. Le résultat peut contenir plusieurs lignes | Le client demande explicitement la batterie et les capteurs |
+| 3 | `LinkLost` au timeout de lecture | Lecture avec délai court (période de contrôle) pour l'arrêt et la télémétrie ; `LinkLost` à la déconnexion, sur erreur d'E/S, quand le keepalive TCP déclare la connexion morte (`freenove::keepalive`, `TcpKeepalive`, `rustix::net`, Linux seulement : `SO_KEEPALIVE` avec `keepalive_idle` 2 s, `keepalive_interval` 1 s, `keepalive_count` 3, et `TCP_USER_TIMEOUT` égal au délai total, soit ≈ 5 s même avec de la télémétrie non acquittée) ou après `remote.idle_timeout` (75 s) de silence. **ADR 0014** | Le client Freenove reste muet pendant l'appui d'une touche et n'interroge la batterie que toutes les 60 s ; le keepalive détecte en quelques secondes une connexion à demi ouverte (client disparu sans FIN) |
+| 4 | — | `LinkLost` **et** `Stop` réessayés tant que la file est pleine (abandon seulement si la boucle de contrôle a disparu ou à l'arrêt) ; les autres commandes sont abandonnées si la file est pleine (ADR 0014) | Le client n'envoie ces ordres qu'une fois : les perdre laisserait rouler le rover |
+| 5 | Valeurs converties à la frontière | Valeurs hors plage **refusées** (pas de saturation) ; `CMD_MOTOR#0#0#0#0` → `Command::Stop` ; `CMD_M_MOTOR` / `CMD_CAR_ROTATE` (roues mecanum) → `Command::Stop` | Sûreté : un ordre mal formé ne fait pas bouger le rover, un ordre non compris l'arrête |
+| 6 | Un client à la fois | Connexion supplémentaire acceptée puis fermée aussitôt ; tampon de ligne borné (`LineBuffer`, 1024 octets) | Comportement Freenove ; mémoire bornée face à un client sans `\n` |
+| 7 | `video_server` diffuse `latest_frame()` | Démarre la caméra à la connexion du client vidéo et l'arrête à sa déconnexion (`VideoServerConfig::capture`) ; détection de déconnexion par lecture avec délai | Comme le serveur Python : `rpicam-vid` ne consomme du CPU que si quelqu'un regarde |
+| 8 | — | `ServerHandle` (RAII) : arrêt par drapeau relu au moins à chaque intervalle de scrutation, `join` borné par le délai d'écriture ; threads réseau à pile de 256 Kio | Aucun thread ne bloque l'arrêt indéfiniment (ADR 0003) |
+| 9 | Nom `FreenoveRemoteServer` dans `remote::freenove` | Type défini dans `freenove::command_server`, réexporté par `freenove` et à la racine du crate | Un module par serveur, comme l'arborescence |
+
+### 3.3 Écarts d'implémentation du binaire `terrarover`
+
+| # | Conception | Implémentation | Raison |
+|---|---|---|---|
+| 1 | `src/{main.rs, config.rs, runtime.rs, observers.rs}` | En plus `src/lib.rs` (le paquet est bibliothèque + exécutable) et `src/sim.rs` ; `main.rs` ne garde que la ligne de commande, la composition matérielle et `stop` | Les tests d'intégration (`tests/`) ne peuvent importer qu'une bibliothèque |
+| 2 | Exemple TOML du § 12 (`[board]`, `[control]`, clés `_ms`, `_us`…) | Sections `[rover.*]` (`RoverConfig`), `[hardware.*]` (`HardwareConfig`), `[remote]`, `[runtime]`, `[log]` ; clés = noms des champs `serde`, durées en chaînes `"500ms"`, clés inconnues refusées partout | Décision du § 12 : pas de couche de traduction. Fichier de référence : `config/terrarover.example.toml`, vérifié par un test (chargé et égal aux valeurs par défaut) |
+| 3 | `[control] loop_watchdog_timeout_ms` | `[runtime] loop_watchdog_timeout`, avec `supervisor_period`, `shutdown_timeout`, `command_queue`, `event_queue` | Le watchdog et les files sont des notions du runtime, absentes de `RoverConfig` |
+| 4 | `[remote] command_port`, `video_port` | `command_address`, `video_address` (`SocketAddr`, `0.0.0.0:5000` et `0.0.0.0:8000` par défaut), `video_enabled`, `idle_timeout`, `keepalive_idle`, `keepalive_interval`, `keepalive_count`, `write_timeout`, `max_line_bytes`, `max_frame_rate` | Adresse d'écoute configurable (ADR 0009) ; réglages du § 3.2 et de l'ADR 0014 |
+| 5 | `[hardware]` obligatoire | Section facultative dans le fichier ; exigée par `run` sans `--sim` ; `stop` dont la configuration est illisible, invalide ou sans `[hardware]` coupe quand même avec le bus et l'adresse de référence (`/dev/i2c-1`, `0x40`) puis sort en erreur (filet de la couche 7 indépendant d'une faute de frappe) ; `run --sim` sans `--config` prend les valeurs par défaut, mais écoute sur `127.0.0.1` (ports 5000 et 8000) au lieu de `0.0.0.0` | Un même format pour la simulation (`config/sim.toml`) et le rover |
+| 6 | Thread `main` : signaux | `SignalHandler` (signal-hook, `Signals::pending`) scruté par le thread principal toutes les 100 ms ; pas de thread dédié | Un thread de moins ; un signal reçu pendant le démarrage n'est pas perdu (installé avant les threads) |
+| 7 | `join` de tous les threads | Attente de la fin de la boucle de contrôle bornée par `runtime.shutdown_timeout` (2 s) ; au-delà, coupure immédiate, erreur, thread abandonné ; puis superviseur et serveurs arrêtés et joints | Une boucle bloquée ne doit pas empêcher le processus de sortir (systemd enchaîne alors `ExecStopPost`) |
+| 8 | Coupure par `cut_all()` en cas de panique | `CutOffGuard` (RAII) dans `Runtime` : `cut_all()` à la destruction du runtime **dans tous les cas**, y compris arrêt normal et échec de démarrage (`Rover::new` en erreur) | « Moteurs coupés en sortie même en cas d'erreur ou de panique » ; état final identique à celui de `terrarover stop` |
+| 9 | `Rover` possédé par le thread de contrôle | Construit (et abonné aux observateurs) par le thread appelant, puis déplacé dans le thread `control` | Une erreur d'initialisation est rendue par `Runtime::start` au lieu d'être découverte dans un thread |
+| 10 | — | Les serveurs réseau scrutent leur drapeau d'arrêt à la période de contrôle (50 ms) | Même temps de réaction que la boucle |
+| 11 | `ChannelObserver` relaie les événements | Ne relaie que `Telemetry` et `BatteryLow`, seuls utilisés par le protocole Freenove ; pertes comptées et journalisées à l'arrêt | Ne pas remplir la file avec des événements inutiles |
+| 12 | Feature `sim` | `sim` **non** activée par défaut (ADR 0002 règle 5) : `cargo run -p terrarover --features sim -- run --sim` ; le binaire de production n'embarque pas la simulation ; `run --sim` compose `SimWorld` (pièce de 4 m × 4 m, ligne, lumière) et un thread `sim-clock` (`ClockPump`) qui fait suivre le temps réel à la `ManualClock` (pas de 2 ms) | Faire tourner le binaire entier sur PC, client Freenove compris, sans alourdir le binaire du Pi ; écoute locale pour ne pas exposer une simulation pilotable au réseau |
+| 13 | Dépendance `terrarover-hardware` | Déclarée sans feature par défaut dans le workspace ; le binaire active `linux` uniquement pour les cibles Linux (`[target.'cfg(target_os = "linux")'.dependencies]`) | Le binaire compile hors Linux (simulation seule) |
+| 14 | `stop` : « ouvre le bus, écrit `ALL_LED_OFF` » | `PcaEmergencyStop` sur un `I2cdev` neuf (`hardware.board.i2c_bus`, `hardware.pwm.address`), sans reconfigurer la puce | Même chemin que l'arrêt d'urgence (ADR 0007) |
+| 15 | `signal-hook`, `toml` (versions non fixées) | `signal-hook` 0.4 (feature `iterator` seule), `toml` 1.x (sans `display`), `tracing-subscriber` 0.3 (`fmt`, `env-filter`, `ansi`) | Dernières versions, fonctionnalités minimales |
 
 ## 4. Responsabilités des composants
 
@@ -215,13 +259,17 @@ refusé par le proxy réseau) ; à faire avec `cross` (ADR 0006). Aucune dépend
 | `FaultInjector` | `sim::fault` | Fait échouer un port à partir du N-ième appel (`fail_from_call`, `fail_always`, `heal`) pour tester la sûreté. |
 | `SimDrivetrain`, `SimServo`, `SimEmergencyStop` | `sim::actuators` | Carte PWM simulée (`BoardSnapshot`) reproduisant ce dont dépend la sûreté : cache des canaux moteurs invalidé par `trip_count()` ou après une écriture en échec, écritures refusées tant que le `TripFlag` est levé, coupure qui contourne le cache. |
 | `EventRecorder` | `sim::observer` | Observateur de test qui enregistre tous les `RoverEvent`. |
-| `FreenoveRemoteServer` | `remote::freenove` | Serveur TCP de commandes (1 client), traduction `CMD_*` ↔ `Command`/`RoverEvent`, signale la perte de lien. |
-| `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo. |
-| `runtime` | `terrarover::runtime` | Threads (contrôle, superviseur, réseau), canaux, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)`. |
+| `protocol` | `remote::freenove::protocol` | Analyse et encodage purs des lignes `CMD_*` (`parse_message`, `encode_event`), `Session` (tête et abonnements d'une connexion, `Session::handle_line`), `LineBuffer` (découpage borné). Voir [protocole-freenove.md](protocole-freenove.md). |
+| `FreenoveRemoteServer` | `remote::freenove::command_server` | Serveur TCP de commandes (1 client), traduction `CMD_*` ↔ `Command`/`RoverEvent`, signale la perte de lien (déconnexion, erreur d'E/S, keepalive TCP, `idle_timeout` ; `LinkLost` et `Stop` réessayés, ADR 0014). |
+| `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo ; démarre et arrête la caméra avec le client. |
+| `ServerHandle` | `remote::freenove` | Thread d'un serveur ; arrêt par drapeau et `join` (aussi au `Drop`). |
+| `Runtime` | `terrarover::runtime` | Construit le `Rover`, démarre les threads (contrôle, superviseur, réseau), canaux bornés, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)` ; arrêt ordonné ; `cut_all()` à sa destruction. |
 | `Supervisor` | `terrarover::runtime` | Surveille le battement ; au déclenchement : lève le `TripFlag`, `cut_all()`, envoie `Command::WatchdogTripped`, puis répète `cut_all()` à chaque période tant que le drapeau est levé. |
-| `SignalHandler` | `terrarover::runtime` | Transforme SIGINT/SIGTERM en `Command::Shutdown`. |
+| `SignalHandler` | `terrarover::runtime` | Transforme SIGINT/SIGTERM en `Command::Shutdown` (via `Runtime::run_until_signal`). |
 | `LogObserver`, `ChannelObserver` | `terrarover::observers` | Journalisation `tracing` ; relais non bloquant des événements vers le thread réseau. |
-| `stop` (sous-commande) | `terrarover::main` | Coupe toutes les sorties PCA9685 hors processus principal (utilisée par `systemd`). |
+| `Config` | `terrarover::config` | Fichier TOML (§ 12) : `RoverConfig`, `HardwareConfig`, sections `remote`, `runtime`, `log`. |
+| `SimComposition`, `ClockPump` | `terrarover::sim` (feature `sim`) | Composition simulée de `run --sim` (binaire construit avec `--features sim`) ; horloge simulée suivant le temps réel. |
+| `stop` (sous-commande) | `terrarover` (`main.rs`) | Coupe toutes les sorties PCA9685 hors processus principal (utilisée par `systemd`). |
 
 ## 5. Ports et types du cœur
 
@@ -1261,7 +1309,7 @@ sequenceDiagram
     Note over RV: Idle → Active(Manual), commande horodatée
     RT->>RV: tick() → set_wheels
     Note over CL,RS: le client se tait ou se déconnecte
-    RS->>CH: Command::LinkLost (fin de connexion ou timeout de lecture)
+    RS->>CH: Command::LinkLost (fin de connexion, erreur d'E/S, keepalive TCP / TCP_USER_TIMEOUT ≈ 5 s ou silence > remote.idle_timeout)
     RT->>RV: handle_command(LinkLost)
     RV->>RV: Active → Idle, brake()
 ```
@@ -1372,12 +1420,12 @@ Défense en profondeur, de la plus fine à la plus grossière (ADR 0007) :
 | Couche | Déclencheur | Action | Où |
 |---|---|---|---|
 | 1. Timeout de commande | `Active(Manual)` sans `Drive` depuis `command_timeout` (500 ms) | `brake()`, → `Idle` | `core::safety::Deadline` |
-| 2. Perte de lien | `LinkLost` ou rien reçu depuis `link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
+| 2. Perte de lien | `LinkLost` (déconnexion, erreur d'E/S, keepalive TCP et `TCP_USER_TIMEOUT` ≈ 5 s, silence > `remote.idle_timeout` 75 s ; réessayée si la file est pleine, ADR 0014) ou rien reçu depuis `link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
 | 3. Batterie critique | tension filtrée (médiane glissante) < seuil pendant `battery_grace` | `brake()`, → `Halted(BatteryCritical)` | `core::safety` |
 | 4. Watchdog de boucle | battement absent depuis `loop_watchdog_timeout` (250 ms = 5 cycles) | `TripFlag` levé, `EmergencyStop::cut_all()` via un descripteur I²C dédié, répété tant que le drapeau est levé ; `Command::WatchdogTripped` → `Halted(LoopStalled)` | thread superviseur (bin) + `core::safety` + adaptateurs PCA9685 (ADR 0011) |
 | 5. RAII | `Drop` de `Rover` puis de `PcaDrivetrain` (fin normale, panique avec déroulement) | `brake()` puis coupure des canaux moteurs | core + hardware |
 | 6. Signaux | SIGINT / SIGTERM | `Command::Shutdown` → séquence d'arrêt, `join` | bin |
-| 7. systemd | arrêt du service, plantage, SIGKILL, OOM | `ExecStopPost=terrarover stop` ; `ExecStartPre=terrarover stop` au démarrage | `deploy/terrarover.service` |
+| 7. systemd | arrêt du service, plantage, SIGKILL, OOM | `ExecStopPost=terrarover stop` ; `ExecStartPre=terrarover stop` au démarrage ; configuration invalide → coupure avec le bus et l'adresse par défaut, puis sortie en erreur | `deploy/terrarover.service` |
 
 **Risque résiduel** : le PCA9685 conserve ses sorties si le Pi plante (noyau figé, coupure du
 Pi seul) ; le watchdog matériel du SoC redémarre le Pi mais ne réinitialise pas le PCA9685, d'où
@@ -1554,13 +1602,14 @@ Modèle synchrone à threads (ADR 0003) :
 
 | Thread | Rôle | Cadence | Communication |
 |---|---|---|---|
-| `main` | Construction, signaux (`signal-hook`), `join` | événementielle | envoie `Shutdown` |
+| `main` | Construction, signaux (`SignalHandler`, scruté toutes les 100 ms), arrêt ordonné, `join` | événementielle | envoie `Shutdown` |
 | `control` | Possède `Rover` ; vide le canal, `tick()`, battement | 50 ms, échéances absolues (pas de dérive) | `Receiver<Command>` ; observateurs |
 | `supervisor` | `LoopWatchdog` sur le battement ; coupure répétée tant que le drapeau est levé | 50 ms | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Command>` (`WatchdogTripped`) |
-| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout | E/S bloquantes | `SyncSender<Command>` ; `Receiver<RoverEvent>` |
+| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Command>` ; `Receiver<RoverEvent>` |
 | `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<dyn Camera>` |
 | `camera-reader` | Lecture de `rpicam-vid` (stdout), découpage JPEG | fps caméra | emplacement unique « dernière image » |
 | processus `rpicam-vid` | Capture et encodage MJPEG | 15 fps | tube stdout |
+| `sim-clock` (`run --sim` seulement) | Fait suivre le temps réel à la `ManualClock` du monde simulé | 2 ms | `Arc<ManualClock>` |
 
 - Canaux **bornés** (`std::sync::mpsc::sync_channel`) ; les producteurs utilisent `try_send` :
   le thread de contrôle n'est jamais bloqué par le réseau, et inversement.
@@ -1591,80 +1640,60 @@ découpé par marqueurs JPEG `FFD8`/`FFD9` dans `RpicamCamera`.
 
 ## 12. Configuration
 
-Un fichier TOML unique, lu par le binaire puis découpé en `RoverConfig` (cœur, comportement) et
-`HardwareConfig` (matériel). Les valeurs matérielles viennent de `materiel.md`.
+Un fichier TOML unique, lu par le binaire (`terrarover::config::Config`) puis découpé en
+`RoverConfig` (cœur, comportement, section `[rover]`) et `HardwareConfig` (matériel, section
+`[hardware]`), plus les sections propres au binaire `[remote]`, `[runtime]` et `[log]`. Les
+valeurs matérielles viennent de `materiel.md`. Les clés sont les noms des champs `serde`, sans
+couche de traduction. Les durées sont des chaînes « entier + unité » (`ns`, `us`, `ms`, `s`),
+par exemple `"500ms"`, `"2s"`, `"10us"` (`core::config::parse_duration`, appliqué par
+`#[serde(with = "core::config::duration_format")]`) : un nombre sans unité ou décimal est
+refusé, pour qu'une faute de frappe ne multiplie pas un délai de sûreté par 1000. Chaque clé est
+facultative, sauf `hardware.board.pcb_version` quand le matériel réel est utilisé ; une clé
+inconnue est refusée **dans toutes les sections** (`deny_unknown_fields` sur les structures de
+configuration du binaire, du cœur et du matériel) : un réglage de sûreté mal orthographié
+arrête le démarrage au lieu de garder silencieusement sa valeur par défaut.
+
+Fichier de référence commenté, avec **toutes** les valeurs par défaut :
+[`config/terrarover.example.toml`](../config/terrarover.example.toml) (un test vérifie qu'il se
+charge et qu'il est égal aux valeurs par défaut). Simulation sur PC :
+[`config/sim.toml`](../config/sim.toml). Extrait :
 
 ```toml
-[board]
-pcb_version = 1              # 1 ou 2 : référence ADC et pont diviseur (materiel.md § 5)
-connect_version = 2          # seule la v2 (LED SPI) est prise en charge
-i2c_bus = "/dev/i2c-1"
-gpio_chip = "/dev/gpiochip0"
-spi_device = "/dev/spidev0.0"
+[rover.control]
+period = "50ms"                                      # cycle de contrôle (20 Hz)
 
-[motors]                     # canaux (avant, arrière)
-front_left = [1, 0]
-rear_left = [2, 3]
-front_right = [7, 6]
-rear_right = [5, 4]
-
-[servos.pan]
-channel = 8
-center_pulse_us = 1389       # 2500 − int((90 + 10) / 0.09), materiel.md § 4.3
-inverted = true
-min_angle_deg = -80.0
-max_angle_deg = 80.0
-
-[servos.tilt]
-channel = 9
-center_pulse_us = 1611       # 500 + int((90 + 10) / 0.09)
-inverted = false
-min_angle_deg = -20.0
-max_angle_deg = 70.0
-
-[ultrasonic]
-trigger_gpio = 27
-echo_gpio = 22
-max_range_mm = 3000
-
-[line]
-gpios = [14, 15, 23]         # gauche, centre, droite
-active_low = false           # à confirmer
-
-[camera]
-width = 400
-height = 300
-fps = 15
-
-[control]
-period_ms = 50
-command_timeout_ms = 500
-link_timeout_ms = 2000
-require_heartbeat = false    # le client Freenove n'envoie pas de heartbeat
-loop_watchdog_timeout_ms = 250
+[rover.safety]
+command_timeout = "500ms"                            # Manual : arrêt sans Drive frais
+require_heartbeat = false                            # le client Freenove n'a pas de heartbeat
 max_speed = 0.8
-full_scale_ramp_ms = 500      # temps de 0 à pleine puissance (rampe d'accélération)
 
-[battery]
-period_ms = 1000
-warning_mv = 6800            # à définir selon le pack (materiel.md § 10)
-critical_mv = 6400
-hysteresis_mv = 200
+[hardware.board]
+pcb_version = "V1"               # OBLIGATOIRE : "V1" ou "V2"
+
+[hardware.motors]                # canaux PCA9685 (avant, arrière)
+front_left = { forward = 1, backward = 0 }
 
 [remote]
-command_port = 5000
-video_port = 8000
+command_address = "0.0.0.0:5000"
+video_address = "0.0.0.0:8000"
+idle_timeout = "75s"                                 # "0s" = désactivé
+keepalive_idle = "2s"                                # keepalive TCP (Linux) ; "0s" = désactivé
+
+[runtime]
+loop_watchdog_timeout = "250ms"
+
+[log]
+level = "info"                   # RUST_LOG est prioritaire
 ```
 
-Correspondance avec `RoverConfig` (`core::config`, `Default` = valeurs ci-dessus, `serde`
-derrière la feature du même nom) : sous-structures `control` (`period`, `telemetry_period`,
-500 ms), `safety` (`command_timeout`, `link_timeout`, `require_heartbeat`, `max_speed`,
-`full_scale_ramp`, `max_consecutive_sensor_errors` = 3), `battery` (`period`, `warning`,
-`critical`, `hysteresis`, `critical_grace` = 3 s), `head` (`HeadLimits`, limites logicielles
-−80°/+80° et −20°/+70°) et `modes` (`obstacle`, `line`, `light`). La rampe est exprimée par une
-durée, `full_scale_ramp` (temps de 0 à pleine puissance, 500 ms, clé TOML
-`full_scale_ramp_ms`), et non par une accélération nue, pour respecter la règle « aucune
-primitive nue ». `RoverConfig::validate`
+Correspondance avec `RoverConfig` (`core::config`, `Default` = valeurs du fichier de
+référence, `serde` derrière la feature du même nom) : sous-structures `control` (`period`,
+`telemetry_period`, 500 ms), `safety` (`command_timeout`, `link_timeout`, `require_heartbeat`,
+`max_speed`, `full_scale_ramp`, `max_consecutive_sensor_errors` = 3), `battery` (`period`,
+`warning`, `critical`, `hysteresis`, `critical_grace` = 3 s), `head` (`HeadLimits`, limites
+logicielles −80°/+80° et −20°/+70°) et `modes` (`obstacle`, `line`, `light`). La rampe est
+exprimée par une durée, `full_scale_ramp` (temps de 0 à pleine puissance, 500 ms), et non par
+une accélération nue, pour respecter la règle « aucune primitive nue ». `RoverConfig::validate`
 vérifie la cohérence (période non nulle, `critical < warning`, limites de tête contenant le
 centre, distances d'évitement ordonnées).
 
@@ -1680,17 +1709,24 @@ nom ; valeurs Freenove par défaut, seul `board.pcb_version` est obligatoire) : 
 `buzzer` (`enabled`, `line`, `active_high`), `leds` (`enabled`, `count`, `order`,
 `spi_speed_hz`) et `camera` (`enabled`, `program`, `width`, `height`, `frames_per_second`,
 `horizontal_flip`, `vertical_flip`, `stop_grace`, `restart_backoff_initial`,
-`restart_backoff_max`, `max_frame_bytes`). Les clés de l'exemple TOML ci-dessus (suffixes
-`_us`, `_deg`, `_mm`, `_ms`, couples `[avant, arrière]`, `pcb_version = 1`) ne sont pas la
-sérialisation directe de ces structures : **à aligner à l'étape du binaire, sans couche de
-traduction** (l'exemple ci-dessus sera réécrit selon les noms des champs `serde`).
+`restart_backoff_max`, `max_frame_bytes`).
+
+Sections du binaire (`terrarover::config`) : `remote` (`enabled`, `command_address`,
+`video_enabled`, `video_address`, `idle_timeout`, `keepalive_idle` (2 s, `"0s"` désactive), `keepalive_interval` (1 s),
+`keepalive_count` (3, validés aux limites du noyau), `write_timeout`, `max_line_bytes`, `max_frame_rate`), `runtime` (`loop_watchdog_timeout`, 250 ms, supérieur à
+`rover.control.period` ; `supervisor_period`, 50 ms ; `shutdown_timeout`, 2 s ;
+`command_queue`, `event_queue`, 64) et `log` (`level`, filtre `tracing-subscriber`).
 
 Différence Pi 3 / Zero 2 W : aucune dans le code ; seules la résolution/fps caméra et
-éventuellement `period_ms` peuvent être ajustées par fichier (`config/zero2w.toml`).
+éventuellement `rover.control.period` peuvent être ajustées par fichier (`config/zero2w.toml`).
 
-Remarque sur le client Freenove : s'il n'émet pas d'ordre tant qu'une touche reste enfoncée
-(**à vérifier**), `command_timeout_ms` arrêtera le rover pendant l'appui ; il faut alors
-l'augmenter et s'appuyer sur la perte de lien. Un client maison enverra ses ordres à 10 Hz.
+Remarque sur le client Freenove : il n'émet qu'un ordre à l'appui d'une touche et un arrêt au
+relâchement (**vérifié** dans `Client/Main.py`, [protocole-freenove.md](protocole-freenove.md)
+§ 6) ; avec `rover.safety.command_timeout` à 500 ms, le rover s'arrête donc pendant l'appui. Pour
+ce client, augmenter ce délai (5 s dans `config/sim.toml`) et s'appuyer sur le relâchement et la
+perte de lien. La valeur par défaut pour le rover réel (500 ms) est **à trancher par
+l'utilisateur** ; risque résiduel chiffré selon ce choix : ADR 0014. Un client maison enverra ses
+ordres à 10 Hz.
 
 ## 13. Stratégie de test
 
@@ -1700,7 +1736,10 @@ l'augmenter et s'appuyer sur la perte de lien. Un client maison enverra ses ordr
 | Transitions d'états | `core::state` | table exhaustive état × déclencheur |
 | Scénarios | `crates/terrarover-core/tests/` | `terrarover-sim` : `ManualClock`, `SimWorld`, `FaultInjector` (ex. « obstacle à 25 cm → contournement », « bus I²C en panne → Halted(Fault) + cut_all », « WatchdogTripped → Halted(LoopStalled) sans écriture, puis Resume → TripFlag abaissé ») |
 | Pilotes de puces et adaptateurs | `terrarover-hardware` `#[cfg(test)]`, `tests/safety_chain.rs` | `embedded-hal-mock` (transactions I²C/SPI/GPIO attendues octet par octet), faux `EchoPins` et horloge locale ; processus `rpicam-vid` simulé par des scripts `sh` (arrêt SIGTERM, SIGKILL après délai, redémarrage) |
-| Protocole | `terrarover-remote` | analyse/encodage de lignes `CMD_*` sans réseau |
+| Protocole | `terrarover-remote` `#[cfg(test)]` (`freenove::protocol`) | analyse/encodage de lignes `CMD_*` sans réseau : cas limites, hors plage, champs manquants, CRLF, plusieurs lignes par paquet, ligne coupée entre deux lectures, ligne sans fin |
+| Serveurs réseau | `crates/terrarover-remote/tests/` | TCP réel sur `127.0.0.1`, port 0 : commandes reçues, `LinkLost` à la déconnexion et après silence, télémétrie renvoyée, client unique, trames vidéo préfixées, pas de doublon, cadence, arrêt rapide ; caméra `SimCamera` |
+| Runtime | `crates/terrarover/tests/runtime_sim.rs`, `runtime` `#[cfg(test)]` | Runtime complet en simulation : commande TCP → moteurs simulés, perte de lien → `Idle`, télémétrie et vidéo, `Shutdown` → threads joints et sorties coupées, boucle bloquée → watchdog (`TripFlag`, `cut_all`, `Halted(LoopStalled)`) puis `Resume` → drapeau abaissé, échec d'initialisation → `cut_all` ; `Supervisor` avec horloge manuelle |
+| Exécutable | `crates/terrarover/tests/cli.rs` | `terrarover` lancé en processus (construit avec `--features sim`) : aide, erreurs de ligne de commande et de configuration, `stop` avec configuration invalide (coupure de repli puis erreur), `run --sim` arrêté proprement par SIGTERM |
 | Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
 
 ## 14. Évolutions prévues

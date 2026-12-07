@@ -1,0 +1,36 @@
+[package]
+name = "terrarover"
+description = "Composition root of TerraRover: configuration, threads, signals, logging; `run` and `stop` subcommands."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# The binary deployed on the Pi carries no simulation (ADR 0002).
+default = []
+# `run --sim`: the whole program on a PC with the simulated adapters
+# (`cargo run -p terrarover --features sim -- run --sim`).
+sim = ["dep:terrarover-sim"]
+
+[dependencies]
+terrarover-core = { workspace = true, features = ["serde"] }
+terrarover-hardware = { workspace = true, features = ["serde"] }
+terrarover-remote.workspace = true
+terrarover-sim = { workspace = true, optional = true }
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
+lexopt.workspace = true
+signal-hook.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Linux back-ends of the hardware crate (I²C, GPIO, SPI, camera process).
+[target.'cfg(target_os = "linux")'.dependencies]
+terrarover-hardware = { workspace = true, features = ["linux", "serde"] }
+linux-embedded-hal.workspace = true
+
+[[test]]
+name = "runtime_sim"
+required-features = ["sim"]

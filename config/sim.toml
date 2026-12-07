@@ -1,0 +1,19 @@
+# Simulation sur PC :
+# `cargo run -p terrarover --features sim -- run --sim --config config/sim.toml`.
+#
+# Pas de section [hardware] : les adaptateurs simulés de terrarover-sim
+# remplacent le matériel. Seules les différences avec les valeurs par défaut
+# (config/terrarover.example.toml) figurent ici.
+
+[rover.safety]
+# Le client Freenove n'envoie qu'un ordre par appui de touche : un délai plus
+# long permet de rouler en maintenant la touche (docs/protocole-freenove.md).
+command_timeout = "5s"
+
+[remote]
+# Écoute locale uniquement : client Freenove lancé sur le même PC.
+command_address = "127.0.0.1:5000"
+video_address = "127.0.0.1:8000"
+
+[log]
+level = "debug"

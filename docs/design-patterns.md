@@ -4,23 +4,23 @@ Chaque pattern de ce document est **nommé dans le doc-comment** du type concern
 (ex. `/// Strategy pattern: ...`). Ajouter un pattern au code sans mettre à jour ce fichier rend
 le travail incomplet (`CLAUDE.md`). Un pattern n'est retenu que s'il simplifie le code.
 
-**État d'implémentation** : les patterns de `terrarover-core`, `terrarover-sim` et
-`terrarover-hardware` sont en place dans le code aux chemins indiqués ci-dessous ; ceux de
-`terrarover-remote` et du binaire sont encore à l'état de conception (crates non créés).
+**État d'implémentation** : tous les patterns de ce document sont en place dans le code, aux
+chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-hardware`,
+`terrarover-remote` et le binaire `terrarover`).
 
 | Pattern | Module | En une phrase |
 |---|---|---|
 | [Ports & Adapters](#1-ports--adapters-architecture-hexagonale) | tout le workspace | Le cœur ne voit que des traits. |
-| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}` ; prévu : `terrarover_remote::freenove` | Traduire un matériel ou un protocole vers un port. |
+| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}`, `terrarover_remote::freenove::{protocol, command_server, video_server}` | Traduire un matériel ou un protocole vers un port. |
 | [Strategy](#3-strategy) | `terrarover_core::modes::{manual, obstacle, line, light}` | Un mode de conduite = un objet interchangeable. |
 | [Factory](#3-bis-factory-fabrique-simple) | `terrarover_core::modes::create` | Un `ModeKind` → la stratégie configurée. |
 | [State](#4-state) | `terrarover_core::state` | Cycle de vie du rover par `enum` et transition pure. |
 | [Command](#5-command) | `terrarover_core::command` | Les ordres sont des données. |
-| [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer` | Diffuser les événements sans couplage. |
-| [Facade](#7-facade) | `terrarover_core::rover` | `Rover` : deux méthodes pour tout piloter. |
+| [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer`, `terrarover::observers` | Diffuser les événements sans couplage. |
+| [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
 | [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}` | Unités et grandeurs matérielles typées. |
-| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}` | Libérer = mettre en sécurité. |
+| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump` | Libérer = mettre en sécurité, arrêter = joindre. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 
 ---
@@ -58,8 +58,15 @@ flowchart LR
     sur un compteur avancé à la main par les tests) (implémentés) ; `SimDrivetrain` reproduit le cache de
     canaux de `PcaDrivetrain` et le refus d'écriture sous `TripFlag`, ce qui permet de tester la
     chaîne d'arrêt sur PC ;
-  - `terrarover_remote::freenove` : couche anti-corruption qui traduit `CMD_MOTOR#…` en `Command`
-    et `RoverEvent` en lignes `CMD_POWER#…`, sans que le cœur connaisse ce format.
+  - `terrarover_remote::freenove` (implémenté) : couche anti-corruption qui traduit
+    `CMD_MOTOR#…` en `Command` et `RoverEvent` en lignes `CMD_POWER#…`, sans que le cœur
+    connaisse ce format. La traduction est pure (`freenove/protocol.rs` : `parse_message`,
+    `encode_event`, `Session::handle_line` avec l'état d'une connexion) ; les serveurs
+    `FreenoveRemoteServer` (`freenove/command_server.rs`, adaptateur **entrant** : produit des
+    `Command`, et sortant : consomme des `RoverEvent`) et `VideoServer`
+    (`freenove/video_server.rs`, adapte le port `Camera` au flux vidéo Freenove) ne font que les
+    E/S. Les conversions d'unités (duty ±4095 → `Speed`, angle 0–180 → `Angle` centré) sont
+    faites là et seulement là ([protocole-freenove.md](protocole-freenove.md)).
 - **Pourquoi** : les interfaces natives (registres PCA9685, fronts GPIO, octets ADS7830, texte
   Freenove) n'ont rien à voir avec le vocabulaire du domaine (`WheelSpeeds`, `Distance`,
   `Command`). L'adaptateur concentre la conversion d'unités et le calibrage.
@@ -98,6 +105,40 @@ classDiagram
     Drivetrain <|.. PcaDrivetrain
     Drivetrain <|.. SimDrivetrain
     PcaDrivetrain --> Pca9685 : adapte
+```
+
+Côté réseau (`terrarover_remote::freenove`) :
+
+```mermaid
+classDiagram
+    class Session {
+        -head: HeadPose
+        -reports: abonnements
+        +handle_line(line) Result~Option~Command~~
+        +encode_event(event) Option~String~
+    }
+    class LineBuffer {
+        -pending: octets bornés
+        +push(bytes, on_line)
+    }
+    class FreenoveRemoteServer {
+        +bind(address, config) Result
+        +spawn(commands, events) Result~ServerHandle~
+    }
+    class VideoServer {
+        -camera: Arc~Camera~
+        +bind(address, camera, config) Result
+        +spawn() Result~ServerHandle~
+    }
+    class Camera {
+        <<trait>>
+        +latest_frame() Option~Frame~
+    }
+    FreenoveRemoteServer ..> LineBuffer : découpe le flux TCP
+    FreenoveRemoteServer ..> Session : une par connexion
+    Session ..> Command : produit
+    Session ..> RoverEvent : encode
+    VideoServer --> Camera : adapte
 ```
 
 ## 3. Strategy
@@ -244,7 +285,10 @@ sequenceDiagram
   `Rover::subscribe` ; observateurs `IndicatorObserver` (`terrarover_core::event::indicator`,
   réexporté par `terrarover_core::event`, **seul propriétaire** des ports `Buzzer`/`LedStrip`
   regroupés dans `IndicatorPorts`, ADR 0012), `EventRecorder` (`terrarover_sim::observer`,
-  enregistreur pour les tests) ; prévus : `LogObserver` et `ChannelObserver` (binaire).
+  enregistreur pour les tests), `LogObserver` et `ChannelObserver` (`terrarover::observers`,
+  implémentés : journal `tracing` et relais vers le thread réseau). Le binaire construit
+  l'`IndicatorObserver` avec les `IndicatorPorts` de la composition et l'abonne
+  (`terrarover::runtime::Runtime::start`).
 - **Commandes d'indicateurs** : `Command::SetBuzzer`/`SetLeds` ne touchent aucun port dans
   `Rover` ; elles sont republiées en `RoverEvent::IndicatorRequested` et appliquées par
   `IndicatorObserver`, qui arbitre seul entre demandes opérateur et signaux d'état (alerte
@@ -254,7 +298,8 @@ sequenceDiagram
   Les tests s'abonnent avec un observateur enregistreur pour vérifier les transitions.
 - **Contraintes** : appel synchrone depuis la boucle de contrôle → un observateur ne bloque
   jamais ; `ChannelObserver` relaie vers un `sync_channel` borné par `try_send` et compte les
-  événements perdus.
+  événements perdus ; il ne relaie que `Telemetry` et `BatteryLow`, seuls utilisés par le
+  protocole Freenove.
 - **Alternatives écartées** : bus d'événements global (Mediator / singleton, interdit par
   `CLAUDE.md` : pas de globales) ; canaux `crossbeam` de diffusion (dépendance supplémentaire
   pour un besoin couvert par un `Vec<Box<dyn RoverObserver>>`) ; scrutation de l'état par les
@@ -272,8 +317,8 @@ classDiagram
     }
     class LogObserver
     class ChannelObserver {
-        -tx: SyncSender~RoverEvent~
-        -dropped: u64
+        -sender: SyncSender~RoverEvent~
+        -dropped: Arc~AtomicU64~
     }
     class IndicatorObserver {
         -buzzer: Option~Box~Buzzer~~
@@ -309,6 +354,12 @@ classDiagram
 - **Alternatives écartées** : exposer les sous-systèmes au runtime (le binaire réimplémenterait
   l'ordre du cycle, non testable sur PC) ; un objet `Rover` partagé par `Arc<Mutex<_>>`
   (contention, verrou tenu pendant des E/S lentes).
+- **Seconde façade** : `terrarover::runtime::Runtime` (`crates/terrarover/src/runtime.rs`).
+  `main` et les tests n'appellent que `Runtime::start(parts, &config)`,
+  `run_until_signal(&mut signals)` et `shutdown()` ; la façade masque les threads `control`,
+  `supervisor`, `remote-cmd`, `remote-video`, les canaux bornés, le `Heartbeat`, le `TripFlag`
+  et l'ordre d'arrêt. Composer le matériel ou la simulation (`RuntimeParts`) reste à l'appelant,
+  ce qui rend le runtime testable en entier sur PC (`tests/runtime_sim.rs`).
 
 ```mermaid
 flowchart LR
@@ -320,6 +371,16 @@ flowchart LR
     F --> KN["kinematics"]
     F --> EV["observers"]
     F --> PT["ports"]
+```
+
+```mermaid
+flowchart LR
+    MAIN["main / tests"] -->|"start · run_until_signal · shutdown"| RT["Runtime (Facade)"]
+    RT --> CT["thread control<br/>(Rover)"]
+    RT --> SV["thread supervisor<br/>(Supervisor)"]
+    RT --> RC["remote-cmd<br/>(FreenoveRemoteServer)"]
+    RT --> RV["remote-video<br/>(VideoServer)"]
+    RT --> CG["CutOffGuard<br/>(cut_all au Drop)"]
 ```
 
 ## 8. Builder
@@ -428,7 +489,14 @@ flowchart LR
     leds}`) : buzzer muet, LED éteintes, filet sous `IndicatorObserver` ;
   - `impl Drop for IndicatorObserver` (`terrarover_core::event::indicator`) : buzzer et LED éteints ;
   - descripteurs GPIO `gpiocdev` (`terrarover_hardware::gpio`) : lignes libérées à la destruction
-    de la requête.
+    de la requête ;
+  - `impl Drop for Runtime` et `CutOffGuard` (`terrarover::runtime`) : si `shutdown()` n'a pas
+    été appelé (erreur, panique du thread principal), arrêt ordonné ; puis, **dans tous les
+    cas**, `EmergencyStop::cut_all()` — y compris quand `Runtime::start` échoue après la
+    composition (rover non initialisable) ;
+  - `impl Drop for ServerHandle` (`terrarover_remote::freenove`) : lève le drapeau d'arrêt du
+    serveur et joint son thread (borné par l'intervalle de scrutation et le délai d'écriture) ;
+  - `impl Drop for ClockPump` (`terrarover::sim`) : arrête et joint le thread `sim-clock`.
 - **Pourquoi** : la mise en sécurité est garantie sur tous les chemins de sortie qui déroulent
   la pile (retour normal, `?`, panique avec `panic = "unwind"`). Les chemins sans déroulement
   (SIGKILL, `abort`, plantage du noyau) sont couverts par d'autres couches (ADR 0007).
@@ -450,6 +518,21 @@ sequenceDiagram
     Note over C: détenue par le thread principal
     C->>C: drop → SIGTERM, attente bornée
     C->>C: si toujours vivant → kill + wait
+```
+
+```mermaid
+sequenceDiagram
+    participant M as main
+    participant RT as Runtime
+    participant CT as thread control
+    participant S as ServerHandle (×2)
+    participant G as CutOffGuard
+    M->>RT: shutdown() (ou drop)
+    RT->>CT: Command::Shutdown
+    CT-->>RT: fin du thread (Rover détruit : frein puis canaux à 0)
+    RT->>S: drop → drapeau d'arrêt, join
+    RT->>G: drop
+    G->>G: EmergencyStop::cut_all()
 ```
 
 ## 11. Proxy (bus I²C partagé)
