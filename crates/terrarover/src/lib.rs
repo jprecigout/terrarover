@@ -9,6 +9,7 @@
 //!
 //! | Module | Content |
 //! |---|---|
+//! | [`banner`] | Start-up banner, version line, colour/terminal rules ([`banner::Presentation`]) |
 //! | [`config`] | TOML configuration file ([`config::Config`]) |
 //! | [`runtime`] | Threads, channels, [`runtime::Supervisor`], [`runtime::SignalHandler`], ordered shutdown |
 //! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] |
@@ -20,6 +21,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod banner;
 pub mod config;
 pub mod observers;
 pub mod runtime;

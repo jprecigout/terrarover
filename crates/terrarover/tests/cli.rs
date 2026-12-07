@@ -2,11 +2,19 @@
 //!
 //! The tests that start the simulation need the `sim` feature
 //! (`cargo test --all --all-features`); the others run in every build.
+//!
+//! The child's stdout and stderr are pipes, never terminals: these tests
+//! check the non-terminal form of the banner (one plain line or one log
+//! message, no ASCII art, no escape sequence). The terminal form is covered
+//! by the unit tests of `terrarover::banner`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const EXE: &str = env!("CARGO_BIN_EXE_terrarover");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// A piece of the ASCII art (the wheels), absent from the non-terminal form.
+const ART_PIECE: &str = "(O)---------(O)";
 
 fn terrarover(args: &[&str]) -> Output {
     Command::new(EXE)
@@ -30,9 +38,51 @@ fn temp_config(name: &str, content: &str) -> PathBuf {
 fn help_and_version() {
     let help = terrarover(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("terrarover run"));
-    let version = terrarover(&["--version"]);
-    assert!(String::from_utf8_lossy(&version.stdout).starts_with("terrarover "));
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(stdout.contains("terrarover run"));
+    assert!(stdout.contains("--no-banner"));
+    for args in [&["--version"][..], &["-V"]] {
+        let version = terrarover(args);
+        assert!(version.status.success());
+        let stdout = String::from_utf8_lossy(&version.stdout);
+        assert!(
+            stdout.starts_with(&format!("terrarover {VERSION}")),
+            "{stdout}"
+        );
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    }
+}
+
+#[test]
+fn help_starts_with_a_one_line_banner_when_piped() {
+    let help = terrarover(&["--help"]);
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    let first = stdout.lines().next().unwrap();
+    assert!(
+        first.starts_with(&format!("TerraRover v{VERSION}")),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(ART_PIECE), "{stdout}");
+    assert!(!stdout.contains('\x1b'), "{stdout}");
+}
+
+/// `run` without `[hardware]` fails after the announcement, on any host.
+#[test]
+fn run_logs_a_single_start_line_when_not_on_a_terminal() {
+    let path = temp_config("banner", "[log]\nlevel = \"info\"\n");
+    for extra in [&[][..], &["--no-banner"]] {
+        let mut args = vec!["run", "--config", path.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let output = terrarover(&args);
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let starting = format!("TerraRover v{VERSION}");
+        assert_eq!(stderr.matches(&starting).count(), 1, "{stderr}");
+        assert!(stderr.contains("starting (hardware)"), "{stderr}");
+        assert!(!stderr.contains(ART_PIECE), "{stderr}");
+        assert!(!stderr.contains('\x1b'), "{stderr}");
+    }
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]
@@ -52,6 +102,9 @@ fn stop_reports_a_missing_hardware_section_after_the_fallback_cut() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("[hardware]"), "{stderr}");
     assert!(stderr.contains("default"), "{stderr}");
+    // `stop` (systemd) stays concise: no banner in any form.
+    assert!(!stderr.contains("TerraRover"), "{stderr}");
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
@@ -110,12 +163,13 @@ mod simulation {
         rx
     }
 
-    fn wait_for_line(lines: &Receiver<String>, needle: &str) {
+    /// Waits for the first line containing `needle` and returns it.
+    fn wait_for_line(lines: &Receiver<String>, needle: &str) -> String {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match lines.recv_timeout(left) {
-                Ok(line) if line.contains(needle) => return,
+                Ok(line) if line.contains(needle) => return line,
                 Ok(_) => {}
                 Err(error) => panic!("no log line containing {needle:?}: {error}"),
             }
@@ -137,6 +191,11 @@ mod simulation {
             .spawn()
             .unwrap();
         let lines = stderr_lines(&mut child);
+        // Not a terminal: one log message instead of the ASCII art.
+        let starting = wait_for_line(&lines, "TerraRover v");
+        assert!(starting.contains("starting (simulation)"), "{starting}");
+        assert!(starting.contains(" INFO "), "{starting}");
+        assert!(!starting.contains('\x1b'), "{starting}");
         wait_for_line(&lines, "runtime started");
 
         // SIGTERM, as sent by systemd (`kill` avoids any unsafe code here).

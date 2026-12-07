@@ -1,8 +1,9 @@
 //! `terrarover` command line.
 //!
 //! ```text
-//! terrarover run [--config PATH] [--sim]   drive the rover (or the simulation)
-//! terrarover stop [--config PATH]          cut every PCA9685 output and exit
+//! terrarover run [--config PATH] [--sim] [--no-banner]   drive the rover (or the simulation)
+//! terrarover stop [--config PATH]                       cut every PCA9685 output and exit
+//! terrarover --help | --version
 //! ```
 //!
 //! `run` reads the configuration (default `/etc/terrarover/terrarover.toml`;
@@ -13,23 +14,28 @@
 //! `ExecStopPost`, safety layer 7 of ADR 0007): it writes `ALL_LED_OFF_H`
 //! through its own I²C descriptor, whatever state the main process left the
 //! board in.
+//!
+//! `run` and `--help` start with the banner of [`terrarover::banner`] (ASCII
+//! art on a terminal, a single line otherwise); `stop` never shows it, its
+//! output stays concise for the systemd journal.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context;
+use terrarover::banner::{Banner, Environment, Presentation, RunMode};
 use terrarover::config::{self, Config};
 use terrarover::runtime::{Runtime, SignalHandler};
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "\
 Usage:
-  terrarover run [--config PATH] [--sim]
+  terrarover run [--config PATH] [--sim] [--no-banner]
   terrarover stop [--config PATH]
   terrarover --help | --version
 
@@ -43,10 +49,13 @@ Options:
                      listening on 127.0.0.1 only).
       --sim          Use the simulated adapters instead of the hardware
                      (builds with the `sim` feature only).
+      --no-banner    Do not print the start-up banner of `run` (a single
+                     \"starting\" log line is written instead).
   -h, --help         Print this help.
   -V, --version      Print the version.
 
-The RUST_LOG environment variable overrides the log filter of the configuration.";
+The RUST_LOG environment variable overrides the log filter of the configuration.
+NO_COLOR (non-empty) or TERM=dumb disables the colours of the banner and logs.";
 
 /// Parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,8 @@ enum Cli {
         config: Option<PathBuf>,
         /// `--sim`.
         sim: bool,
+        /// `false` with `--no-banner`.
+        banner: bool,
     },
     /// `stop`.
     Stop {
@@ -77,20 +88,27 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, lexopt::E
     let mut subcommand: Option<String> = None;
     let mut config = None;
     let mut sim = false;
+    let mut banner = true;
     while let Some(arg) = parser.next()? {
         match arg {
             Short('h') | Long("help") => return Ok(Cli::Help),
             Short('V') | Long("version") => return Ok(Cli::Version),
             Short('c') | Long("config") => config = Some(PathBuf::from(parser.value()?)),
             Long("sim") => sim = true,
+            Long("no-banner") => banner = false,
             Value(value) if subcommand.is_none() => subcommand = Some(value.string()?),
             _ => return Err(arg.unexpected()),
         }
     }
     match subcommand.as_deref() {
-        Some("run") => Ok(Cli::Run { config, sim }),
-        Some("stop") if !sim => Ok(Cli::Stop { config }),
-        Some("stop") => Err("--sim is only valid with `run`".into()),
+        Some("run") => Ok(Cli::Run {
+            config,
+            sim,
+            banner,
+        }),
+        Some("stop") if sim => Err("--sim is only valid with `run`".into()),
+        Some("stop") if !banner => Err("--no-banner is only valid with `run`".into()),
+        Some("stop") => Ok(Cli::Stop { config }),
         Some(other) => Err(format!("unknown subcommand `{other}`").into()),
         None => Err("missing subcommand (`run` or `stop`)".into()),
     }
@@ -106,14 +124,21 @@ fn main() -> ExitCode {
     };
     let result = match cli {
         Cli::Help => {
-            println!("{USAGE}");
+            let stdout = std::io::stdout();
+            let header =
+                Banner::current(None).render(Presentation::select(&Environment::detect(&stdout)));
+            println!("{header}\n{USAGE}");
             Ok(())
         }
         Cli::Version => {
-            println!("terrarover {}", env!("CARGO_PKG_VERSION"));
+            println!("{}", Banner::current(None).version_output());
             Ok(())
         }
-        Cli::Run { config, sim } => run(config.as_deref(), sim),
+        Cli::Run {
+            config,
+            sim,
+            banner,
+        } => run(config.as_deref(), sim, banner),
         Cli::Stop { config } => stop(config.as_deref()),
     };
     match result {
@@ -147,22 +172,45 @@ fn init_logging(config: &Config) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        // No colour codes in the systemd journal or in a pipe.
-        .with_ansi(std::io::stderr().is_terminal())
+        // No colour codes in the systemd journal or in a pipe, nor with
+        // NO_COLOR / TERM=dumb: same rules as the banner.
+        .with_ansi(Presentation::select(&Environment::detect(&std::io::stderr())).is_colored())
         .with_thread_names(true)
         .try_init()
         .map_err(|error| anyhow::anyhow!("cannot install the logger: {error}"))
 }
 
+/// Announces the start of `run`, before any thread is started.
+///
+/// On a terminal (and without `--no-banner`), the ASCII art goes to stderr;
+/// otherwise (systemd journal, pipe, `--no-banner`) a single `tracing`
+/// message replaces it, so the journal keeps one event per line. Purely
+/// cosmetic: no delay, and a failed write is ignored (it must never prevent
+/// the rover from starting, nor its safety chain from being set up).
+fn announce(mode: RunMode, show_banner: bool) {
+    let banner = Banner::current(Some(mode));
+    let stderr = std::io::stderr();
+    match Presentation::select(&Environment::detect(&stderr)) {
+        art @ Presentation::Art { .. } if show_banner => {
+            // One `write_all` on the locked handle: the art is not
+            // interleaved with anything else.
+            let _ = stderr.lock().write_all(banner.render(art).as_bytes());
+        }
+        _ => tracing::info!("{}", banner.one_line()),
+    }
+}
+
 /// `run`: build the adapters, start the runtime, wait for a signal.
-fn run(path: Option<&Path>, sim: bool) -> anyhow::Result<()> {
+fn run(path: Option<&Path>, sim: bool, show_banner: bool) -> anyhow::Result<()> {
     // Checked first: a configuration error would hide the real problem.
     if sim && !cfg!(feature = "sim") {
         anyhow::bail!(NO_SIM_SUPPORT);
     }
     let config = load_config(path, sim)?;
     init_logging(&config)?;
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), sim, "starting");
+    // After the logger (the non-terminal form is a log message), before
+    // the signal handler and the threads.
+    announce(RunMode::from_sim_flag(sim), show_banner);
     // Installed before any thread starts, so that a signal received during
     // start-up is not lost (it is handled once the runtime runs).
     let mut signals = SignalHandler::install()?;
@@ -324,14 +372,24 @@ mod tests {
             parse(&["run"]),
             Ok(Cli::Run {
                 config: None,
-                sim: false
+                sim: false,
+                banner: true
             })
         );
         assert_eq!(
             parse(&["run", "--sim", "--config", "a.toml"]),
             Ok(Cli::Run {
                 config: Some("a.toml".into()),
-                sim: true
+                sim: true,
+                banner: true
+            })
+        );
+        assert_eq!(
+            parse(&["run", "--no-banner"]),
+            Ok(Cli::Run {
+                config: None,
+                sim: false,
+                banner: false
             })
         );
         assert_eq!(
@@ -358,6 +416,7 @@ mod tests {
         assert!(parse(&["run", "--config"]).is_err());
         assert!(parse(&["run", "--speed"]).is_err());
         assert!(parse(&["stop", "--sim"]).is_err());
+        assert!(parse(&["stop", "--no-banner"]).is_err());
     }
 
     #[test]
@@ -368,7 +427,7 @@ mod tests {
     #[cfg(not(feature = "sim"))]
     #[test]
     fn sim_is_refused_without_the_feature() {
-        let error = run(None, true).unwrap_err();
+        let error = run(None, true, true).unwrap_err();
         assert!(format!("{error:#}").contains("--features sim"), "{error:#}");
     }
 }

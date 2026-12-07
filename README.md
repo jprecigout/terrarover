@@ -49,6 +49,33 @@ piloter la simulation depuis une autre machine, fournir une configuration avec
 `remote.command_address` / `remote.video_address` explicites. Un exécutable compilé sans
 `--features sim` refuse `run --sim` avec un message d'erreur.
 
+### Bannière, version et couleurs
+
+Dans un terminal, `terrarover run` commence par afficher sur la sortie d'erreur la bannière du
+projet (couleurs du logo : « Terra » en vert, « Rover » en orange), avant le démarrage des
+threads et sans aucune temporisation :
+
+```text
+       .-"""-.
+      / .-"-. \
+         (o)            TerraRover
+    ______|______       Exploration and surveillance rover in Rust
+   [|  o     o  |]      v0.1.0 (520f762) · simulation
+   (O)---------(O)
+```
+
+- La ligne de version donne la version du paquet, le commit court (fourni à la compilation par
+  `crates/terrarover/build.rs` via `git rev-parse --short HEAD` ; absent si `git` ou le dépôt ne
+  sont pas disponibles, par exemple dans le conteneur `cross`) et le mode (`hardware` ou
+  `simulation`).
+- Hors terminal (journal systemd, tube, fichier), pas d'art ASCII : un seul message de journal
+  `TerraRover v0.1.0 (520f762) starting (hardware)`. Même chose avec `run --no-banner`.
+- `NO_COLOR` (non vide, cf. [no-color.org](https://no-color.org)) ou `TERM=dumb` : bannière et
+  journaux sans couleur.
+- `terrarover --help` commence par la même bannière (sans le mode) ; `terrarover --version`
+  (`-V`) n'affiche que `terrarover 0.1.0 (520f762)`. `terrarover stop` n'affiche jamais de
+  bannière.
+
 ## Lancer sur le Raspberry Pi
 
 Prérequis : sur le PC, Docker et [`cross`](https://github.com/cross-rs/cross) (ADR 0006) ; sur le

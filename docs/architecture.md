@@ -149,7 +149,8 @@ terrarover/
 │   │   ├── src/{lib.rs, freenove/{mod.rs, protocol.rs, command_server.rs, video_server.rs}}
 │   │   └── tests/{command_server.rs, video_server.rs}   # TCP sur 127.0.0.1, port 0
 │   └── terrarover/
-│       ├── src/{main.rs, lib.rs, config.rs, runtime.rs, observers.rs, sim.rs}
+│       ├── build.rs                                      # commit Git court (bannière)
+│       ├── src/{main.rs, lib.rs, banner.rs, config.rs, runtime.rs, observers.rs, sim.rs}
 │       └── tests/{runtime_sim.rs, cli.rs}               # runtime complet simulé, exécutable
 ├── README.md               # lancer en simulation et sur le Pi
 └── docs/
@@ -229,6 +230,7 @@ serveur Python).
 | 13 | Dépendance `terrarover-hardware` | Déclarée sans feature par défaut dans le workspace ; le binaire active `linux` uniquement pour les cibles Linux (`[target.'cfg(target_os = "linux")'.dependencies]`) | Le binaire compile hors Linux (simulation seule) |
 | 14 | `stop` : « ouvre le bus, écrit `ALL_LED_OFF` » | `PcaEmergencyStop` sur un `I2cdev` neuf (`hardware.board.i2c_bus`, `hardware.pwm.address`), sans reconfigurer la puce | Même chemin que l'arrêt d'urgence (ADR 0007) |
 | 15 | `signal-hook`, `toml` (versions non fixées) | `signal-hook` 0.4 (feature `iterator` seule), `toml` 1.x (sans `display`), `tracing-subscriber` 0.3 (`fmt`, `env-filter`, `ansi`) | Dernières versions, fonctionnalités minimales |
+| 16 | — | Bannière (`banner`) : art ASCII sur stderr au début de `run` et en tête de `--help` si la sortie est un terminal (couleurs du logo sauf `NO_COLOR` non vide ou `TERM=dumb`, règle appliquée aussi aux journaux) ; sinon une seule ligne (message `tracing` pour `run`) ; `run --no-banner` ; jamais pour `stop` ; commit court embarqué par `build.rs` s'il est disponible | Identifier la version en service sans gêner le journal systemd ni retarder le démarrage (écriture unique, erreurs ignorées, avant les threads) |
 
 ## 4. Responsabilités des composants
 
@@ -276,6 +278,7 @@ serveur Python).
 | `LogObserver`, `ChannelObserver` | `terrarover::observers` | Journalisation `tracing` ; relais non bloquant des événements vers le thread réseau. |
 | `Config` | `terrarover::config` | Fichier TOML (§ 12) : `RoverConfig`, `HardwareConfig`, sections `remote`, `runtime`, `log`. |
 | `SimComposition`, `ClockPump` | `terrarover::sim` (feature `sim`) | Composition simulée de `run --sim` (binaire construit avec `--features sim`) ; horloge simulée suivant le temps réel. |
+| `Banner`, `Presentation` | `terrarover::banner` | Bannière de démarrage et ligne de version ; choix pur art coloré / art brut / ligne unique selon le terminal, `NO_COLOR` et `TERM`. |
 | `stop` (sous-commande) | `terrarover` (`main.rs`) | Coupe toutes les sorties PCA9685 hors processus principal (utilisée par `systemd`). |
 
 ## 5. Ports et types du cœur
@@ -1747,7 +1750,7 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 | Protocole | `terrarover-remote` `#[cfg(test)]` (`freenove::protocol`) | analyse/encodage de lignes `CMD_*` sans réseau : cas limites, hors plage, champs manquants, CRLF, plusieurs lignes par paquet, ligne coupée entre deux lectures, ligne sans fin |
 | Serveurs réseau | `crates/terrarover-remote/tests/` | TCP réel sur `127.0.0.1`, port 0 : commandes reçues, `LinkLost` à la déconnexion et après silence, télémétrie renvoyée, client unique, trames vidéo préfixées, pas de doublon, cadence, arrêt rapide ; caméra `SimCamera` |
 | Runtime | `crates/terrarover/tests/runtime_sim.rs`, `runtime` `#[cfg(test)]` | Runtime complet en simulation : commande TCP → moteurs simulés, perte de lien → `Idle`, télémétrie et vidéo, `Shutdown` → threads joints et sorties coupées, boucle bloquée → watchdog (`TripFlag`, `cut_all`, `Halted(LoopStalled)`) puis `Resume` → drapeau abaissé, échec d'initialisation → `cut_all` ; `Supervisor` avec horloge manuelle |
-| Exécutable | `crates/terrarover/tests/cli.rs` | `terrarover` lancé en processus (construit avec `--features sim`) : aide, erreurs de ligne de commande et de configuration, `stop` avec configuration invalide (coupure de repli puis erreur), `run --sim` arrêté proprement par SIGTERM |
+| Exécutable | `crates/terrarover/tests/cli.rs` | `terrarover` lancé en processus (construit avec `--features sim`) : aide et version, bannière hors terminal (une ligne pour `--help`, un message de journal pour `run`, rien pour `stop`), erreurs de ligne de commande et de configuration, `stop` avec configuration invalide (coupure de repli puis erreur), `run --sim` arrêté proprement par SIGTERM |
 | Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
 
 ## 14. Évolutions prévues
