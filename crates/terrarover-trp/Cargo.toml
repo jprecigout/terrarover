@@ -1,0 +1,24 @@
+[package]
+name = "terrarover-trp"
+description = "TerraRover Protocol (TRP): wire types, encoding and Noise sessions, without any I/O (ADR 0015). Shared by the rover and the browser client (WebAssembly)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+# Compact, non self-describing encoding of the wire types (ADR 0015 § 4).
+postcard = { workspace = true }
+# Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s (ADR 0015 § 2): no hand-made crypto.
+snow = { workspace = true }
+# Text form of the pre-shared key (configuration file, browser input).
+base64 = { workspace = true }
+# Erases the pre-shared key from memory when it is dropped.
+zeroize = { workspace = true }
+
+# No `getrandom` feature here: in the browser, snow draws its ephemeral keys
+# from `getrandom`, whose JavaScript backend (`wasm_js`) must be enabled by the
+# final WebAssembly crate (`terrarover-pilot-web`, step 7 of the ADR 0015
+# plan), as `getrandom` recommends for libraries.

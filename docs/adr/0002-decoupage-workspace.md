@@ -3,6 +3,7 @@
 - **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
+- **Complété par** : ADR 0015 (sixième crate `terrarover-trp` : bibliothèque de protocole sans E/S, ni cœur ni adaptateur, indépendante du cœur et compilée aussi en WebAssembly ; `terrarover-remote` en dépendra, ce que la règle 1 n'interdit pas)
 
 ## Contexte
 

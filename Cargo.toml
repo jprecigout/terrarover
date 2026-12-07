@@ -7,6 +7,7 @@ members = [
     "crates/terrarover-hardware",
     "crates/terrarover-remote",
     "crates/terrarover-sim",
+    "crates/terrarover-trp",
     "crates/terrarover",
 ]
 
@@ -22,9 +23,16 @@ terrarover-sim = { path = "crates/terrarover-sim" }
 # Without its default `linux` feature: the binary enables it on Linux targets only.
 terrarover-hardware = { path = "crates/terrarover-hardware", default-features = false }
 terrarover-remote = { path = "crates/terrarover-remote" }
+terrarover-trp = { path = "crates/terrarover-trp" }
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+# TRP protocol (ADR 0015). Only `terrarover-trp` uses them.
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+# Only what NNpsk0_25519_ChaChaPoly_BLAKE2s needs (smaller WebAssembly).
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
+zeroize = "1"
+base64 = "0.22"
 # Hardware access (ADR 0004, ADR 0005). Only `terrarover-hardware` uses them.
 embedded-hal = "1.0.0"
 embedded-hal-mock = { version = "0.11.1", default-features = false, features = ["eh1"] }

@@ -19,9 +19,10 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer`, `terrarover::observers` | Diffuser les événements sans couplage. |
 | [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
-| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}` | Unités, grandeurs matérielles et identifiants typés. |
-| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump` | Libérer = mettre en sécurité, arrêter = joindre. |
+| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}`, `terrarover_trp::{wire::{Permille, HeadDegrees, VersionRange}, crypto::Psk}` | Unités, grandeurs matérielles et identifiants typés. |
+| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
+| [Typestate](#12-typestate-session-trp) | `terrarover_trp::session` | Une session TRP ne peut envoyer d'ordre qu'après poignée de main et `Hello`. |
 
 ---
 
@@ -474,7 +475,13 @@ sequenceDiagram
     `terrarover_hardware::config::GpioLine` (offset de ligne GPIO) ;
   - `terrarover_core::command::RequestId` (implémenté) : identifiant de corrélation d'une
     requête, non nul, créé **uniquement** par l'allocateur partagé `RequestIds` (champ privé) :
-    deux adaptateurs ne peuvent pas obtenir le même (ADR 0016).
+    deux adaptateurs ne peuvent pas obtenir le même (ADR 0016) ;
+  - `terrarover_trp::wire` (implémenté) : `Permille` (puissance en millièmes, ±1000) et
+    `HeadDegrees` (±90°), validés au décodage par `TryFrom` (serde `try_from`) : une valeur
+    hors plage reçue du réseau est refusée, jamais saturée ; `VersionRange` (min ≤ max) ;
+  - `terrarover_trp::crypto::Psk` (implémenté) : clé pré-partagée de 32 octets, dont le `Debug`
+    n'affiche jamais le contenu, sans `PartialEq` (une comparaison naïve de secrets n'est pas en
+    temps constant), effacée à sa destruction (§ 10).
 - **Pourquoi** : les erreurs typiques d'un robot sont des confusions d'unités (cm/mm, degrés
   Freenove 0–180 contre angle centré, duty contre ratio). Le type porte l'invariant (bornes) et
   la conversion (`TryFrom`) est l'unique endroit où une valeur brute entre.
@@ -491,6 +498,11 @@ flowchart LR
 ## 10. RAII
 
 - **Où** :
+  - `impl Drop for Psk` (`terrarover_trp::crypto`, implémenté) : libérer = **effacer le
+    secret**. Les 32 octets de la clé pré-partagée sont remis à zéro par `zeroize` (écritures
+    volatiles, que l'optimiseur ne peut pas supprimer comme écritures mortes) ; la copie
+    décodée par `Psk::from_base64` est enveloppée dans `Zeroizing`. La copie gardée par `snow`
+    pendant la poignée de main échappe à ce crate ;
   - `impl Drop for Rover` (`terrarover_core::rover`) : exécute `shutdown()` s'il n'a pas déjà eu
     lieu — `brake()` des moteurs (`cut_all()` si le frein échoue), tête centrée puis relâchée,
     transition vers `ShuttingDown` notifiée aux observateurs (best effort, erreurs journalisées) ;
@@ -592,13 +604,48 @@ classDiagram
     Ads7830 --> I2c : batterie, lumière
 ```
 
+## 12. Typestate (session TRP)
+
+- **Où** : `terrarover_trp::session` (crate `terrarover-trp`, ADR 0015 § 3 et § 4). Côté
+  rover : `ServerHandshake` → `ServerAwaitingHello` → `Authenticated` → `ServerSession` ;
+  côté navigateur : `ClientHandshake` → `ClientAwaitingWelcome` → `ClientSession`. Chaque
+  étape consomme la précédente (`self` par valeur). `Session<S: Side>` est générique sur un
+  marqueur scellé (`Client`, `Server`) qui fixe les types de messages envoyés et reçus.
+- **Pourquoi** : l'ordre de la session est une règle de sécurité. Le compilateur interdit
+  d'envoyer un ordre avant la poignée de main, de traiter un ordre avant le `Hello` (seul
+  message qui prouve la détention de la clé, le premier message Noise pouvant être rejoué),
+  ou de relire un `Hello`. Contrairement au `Rover`, dont l'état change à l'exécution, une
+  session progresse une seule fois et dans un seul sens : chaque étape est connue du code
+  appelant.
+- **Alternatives écartées** : un `enum` d'états avec `match` à chaque message (les erreurs
+  d'ordre deviennent des erreurs d'exécution) ; laisser `snow` porter seul l'état (il ne
+  connaît ni le `Hello`, ni les versions, ni la numérotation).
+
+```mermaid
+stateDiagram-v2
+    state "Rover" as R {
+        [*] --> ServerHandshake
+        ServerHandshake --> ServerAwaitingHello : respond(message 1)
+        ServerAwaitingHello --> Authenticated : receive_hello, version commune
+        ServerAwaitingHello --> [*] : aucune version commune (Goodbye)
+        Authenticated --> ServerSession : welcome
+        Authenticated --> [*] : refuse (Busy)
+    }
+    state "Navigateur" as C {
+        [*] --> ClientHandshake : start (message 1)
+        ClientHandshake --> ClientAwaitingWelcome : finish(message 2), envoie Hello
+        ClientAwaitingWelcome --> ClientSession : receive(Welcome)
+        ClientAwaitingWelcome --> [*] : Goodbye ou version non proposée
+    }
+```
+
 ---
 
 ## Patterns envisagés et écartés
 
 | Pattern | Contexte envisagé | Raison du rejet |
 |---|---|---|
-| Typestate | Init du PCA9685 (`Pca9685<Unconfigured>` → `<Ready>`) ; `Rover<State>` | Le constructeur `Pca9685::init` configure la fréquence, l'état non configuré n'est donc pas représentable ; l'état du rover change à l'exécution. |
+| Typestate | Init du PCA9685 (`Pca9685<Unconfigured>` → `<Ready>`) ; `Rover<State>` | Le constructeur `Pca9685::init` configure la fréquence, l'état non configuré n'est donc pas représentable ; l'état du rover change à l'exécution. (Retenu en revanche pour la session TRP, § 12.) |
 | Null Object | Buzzer et LED absents | `Option<Box<dyn Buzzer>>` est explicite et idiomatique. |
 | Decorator | Empiler gouverneur de vitesse et rampe autour de `Drivetrain` | La sûreté doit voir l'état et le mode ; une fonction `SpeedGovernor::limit` appelée par la façade est plus simple à lire et à tester. |
 | Singleton / registre global | Accès au bus I²C | Interdit (`CLAUDE.md`) ; le bus est partagé par `bus::SharedI2c` (§ 11) et injecté. |
