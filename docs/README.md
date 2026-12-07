@@ -1,0 +1,41 @@
+# Documentation de TerraRover
+
+TerraRover est une voiture robot 4 roues motrices (kit Freenove 4WD Smart Car) pilotée par un
+Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
+[`CLAUDE.md`](../CLAUDE.md), qui fait foi.
+
+## Documents
+
+| Document | Contenu |
+|---|---|
+| [architecture.md](architecture.md) | Vue d'ensemble hexagonale, crates, ports (signatures Rust), flux de données, machine d'états, arrêt sûr, concurrence, caméra, configuration, tests |
+| [design-patterns.md](design-patterns.md) | Patterns retenus (nom, module, raison, alternatives, diagramme) et patterns écartés |
+| [materiel.md](materiel.md) | Inventaire, brochage, adresses I²C, constantes électriques, points à confirmer — **fait foi pour le matériel** |
+| [adr/](adr/) | Décisions d'architecture |
+
+## Décisions d'architecture (ADR)
+
+| N° | Titre | Statut |
+|---|---|---|
+| [0001](adr/0001-architecture-hexagonale.md) | Architecture hexagonale (ports & adaptateurs) | proposé |
+| [0002](adr/0002-decoupage-workspace.md) | Découpage du workspace Cargo | proposé |
+| [0003](adr/0003-concurrence-threads-synchrones.md) | Threads synchrones, pas de runtime async | proposé |
+| [0004](adr/0004-acces-materiel-linux.md) | Accès matériel : `linux-embedded-hal` + `gpiocdev`, pilotes génériques `embedded-hal` | proposé |
+| [0005](adr/0005-camera-processus-rpicam-vid.md) | Caméra : processus enfant `rpicam-vid` | proposé |
+| [0006](adr/0006-compilation-croisee-cross.md) | Compilation croisée `aarch64` avec `cross` | proposé |
+| [0007](adr/0007-chaine-arret-sur.md) | Chaîne d'arrêt sûr en défense en profondeur | proposé |
+| [0008](adr/0008-injection-ports-et-erreurs.md) | Injection des ports et erreur commune `PortError` | proposé |
+| [0009](adr/0009-protocole-telecommande-freenove.md) | Télécommande : protocole TCP Freenove d'abord | proposé |
+| [0010](adr/0010-vitesse-normalisee-sans-odometrie.md) | Vitesse en rapport normalisé, sans odométrie ; vitesse nulle = frein | proposé |
+| [0011](adr/0011-declenchement-watchdog.md) | Déclenchement du watchdog : `TripFlag` partagé et `Command::WatchdogTripped` | accepté |
+| [0012](adr/0012-indicateurs-possedes-par-observateur.md) | Buzzer et LED possédés par le seul `IndicatorObserver` | accepté |
+
+Format d'un ADR : statut, date, **Contexte**, **Décision**, **Alternatives considérées**,
+**Conséquences**. Un ADR accepté n'est pas modifié : on le remplace par un nouvel ADR qui le
+déclare « remplacé ».
+
+## Conventions
+
+- Documentation en français ; code, identifiants et doc-comments en anglais.
+- Tous les diagrammes en Mermaid (blocs ` ```mermaid `), aucune image.
+- La documentation est mise à jour dans le même commit que le code qu'elle décrit.

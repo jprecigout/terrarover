@@ -1,0 +1,1576 @@
+# Architecture de TerraRover
+
+Ce document décrit l'architecture logicielle de TerraRover : découpage en crates, ports
+(traits) et adaptateurs, flux de données, machine d'états, chaîne d'arrêt sûr et contraintes de
+la cible. Les décisions qui le fondent sont tracées dans les [ADR](adr/) ; les patterns sont
+détaillés dans [design-patterns.md](design-patterns.md) ; le matériel dans [materiel.md](materiel.md).
+
+## 1. Objectifs et contraintes
+
+| Objectif | Traduction architecturale |
+|---|---|
+| Cœur testable sur PC | Le cœur (`terrarover-core`) ne dépend d'aucun crate matériel ; tout passe par des ports (ADR 0001). |
+| Indépendance vis-à-vis de la carte | Pi 3 et Zero 2 W diffèrent par la configuration uniquement (chemins `/dev`, budget caméra). |
+| Arrêt sûr | Défense en profondeur : timeout de commande, watchdog de boucle, coupure I²C indépendante, `Drop`, `systemd` (ADR 0007). |
+| Cible contrainte (Zero 2 W : 512 Mo, 4 × A53) | Threads synchrones peu nombreux, pas de runtime async (ADR 0003), caméra dans un processus séparé (ADR 0005), dépendances légères. |
+| Évolutivité | Nouveaux modes de conduite = nouvelle `Strategy` ; nouveau matériel = nouvel adaptateur ; nouveau protocole = nouvel adaptateur entrant. |
+
+## 2. Vue d'ensemble hexagonale
+
+Le cœur est entouré de **ports entrants** (ce que le monde demande au rover : `Command`) et de
+**ports sortants** (ce dont le rover a besoin : moteurs, capteurs, horloge, observateurs).
+Les adaptateurs implémentent les ports sortants ou produisent des `Command`.
+
+```mermaid
+flowchart LR
+    subgraph IN["Adaptateurs entrants (pilotants)"]
+        REMOTE["FreenoveRemoteServer<br/>(terrarover-remote)"]
+        SIGNALS["SignalHandler<br/>(terrarover, binaire)"]
+        SUPERV["Supervisor<br/>(terrarover, binaire)"]
+        TESTS["Scénarios de test<br/>(tests/)"]
+    end
+
+    subgraph CORE["terrarover-core (aucune E/S)"]
+        CMD["Command"]
+        ROVER["Rover (Facade)"]
+        SM["RoverState<br/>(machine d'états)"]
+        MODES["DriveMode<br/>(Strategy)"]
+        SAFETY["safety :<br/>Deadline · SpeedGovernor · LoopWatchdog"]
+        KIN["kinematics :<br/>mix_arcade"]
+        EVT["RoverEvent → RoverObserver"]
+        PORTS["Ports sortants (traits)"]
+    end
+
+    subgraph OUT["Adaptateurs sortants (pilotés)"]
+        HW["terrarover-hardware<br/>PCA9685 · ADS7830 · HC-SR04 · IR · buzzer · WS2812 · rpicam-vid"]
+        SIM["terrarover-sim<br/>adaptateurs simulés · SimWorld"]
+        OBS["Observateurs :<br/>LogObserver · ChannelObserver ·<br/>IndicatorObserver (possède Buzzer, LedStrip)"]
+    end
+
+    REMOTE -->|Command| CMD
+    SIGNALS -->|"Command::Shutdown"| CMD
+    SUPERV -->|"Command::WatchdogTripped"| CMD
+    TESTS -->|Command| CMD
+    CMD --> ROVER
+    ROVER --> SM
+    ROVER --> MODES
+    ROVER --> SAFETY
+    MODES --> KIN
+    ROVER --> EVT
+    ROVER --> PORTS
+    HW -.->|implémente| PORTS
+    SIM -.->|implémente| PORTS
+    OBS -.->|implémente| EVT
+```
+
+Règle de dépendance : **toutes les flèches de compilation pointent vers `terrarover-core`**. Le
+cœur ne connaît ni `linux-embedded-hal`, ni `gpiocdev`, ni `rustix`, ni TCP, ni `rpicam-vid`.
+
+## 3. Découpage en crates
+
+```mermaid
+flowchart BT
+    CORE["terrarover-core<br/>lib · domaine + application"]
+    HW["terrarover-hardware<br/>lib · adaptateurs Linux"]
+    SIM["terrarover-sim<br/>lib · adaptateurs simulés"]
+    REM["terrarover-remote<br/>lib · protocole réseau"]
+    BIN["terrarover<br/>bin · racine de composition"]
+
+    HW --> CORE
+    SIM --> CORE
+    REM --> CORE
+    BIN --> CORE
+    BIN --> HW
+    BIN --> REM
+    BIN -.->|"feature sim"| SIM
+    CORE -.->|"dev-dependency, tests/ uniquement"| SIM
+```
+
+| Crate | Type | Responsabilité unique | Dépendances externes prévues |
+|---|---|---|---|
+| `terrarover-core` | lib | Règles métier : unités, ports, commandes, machine d'états, modes de conduite, sûreté logique, événements. Aucune E/S. | `thiserror`, `tracing` (façade seule) ; `serde` derrière la feature `serde` |
+| `terrarover-hardware` | lib | Adaptateurs Linux des ports : pilotes de puces génériques sur `embedded-hal` (PCA9685, ADS7830), GPIO (HC-SR04, IR, buzzer), SPI (WS2812), caméra (`rpicam-vid`), arrêt d'urgence, `HardwareBuilder`. | `embedded-hal` 1.x, `embedded-hal-bus`, `linux-embedded-hal`, `gpiocdev`, `rustix` (signaux au processus caméra, sans `unsafe`), `thiserror`, `tracing`, `serde` ; dev : `embedded-hal-mock` |
+| `terrarover-sim` | lib | Équivalents simulés de chaque port, horloge manuelle, monde 2D (`SimWorld`) avec obstacles et ligne, injection de pannes. | `thiserror` |
+| `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent`. | `thiserror`, `tracing` |
+| `terrarover` | bin | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml`, `tracing-subscriber`, `signal-hook`, `lexopt` |
+
+Justification détaillée et alternatives : ADR 0002. Points saillants :
+
+- `terrarover-core` regroupe domaine **et** services applicatifs (`Rover`) : les séparer en deux
+  crates n'apporterait aucune frontière utile à cette taille de projet.
+- Les tests d'intégration du cœur (`crates/terrarover-core/tests/`) utilisent `terrarover-sim` en
+  `dev-dependency`. Les tests unitaires internes (`#[cfg(test)]`) n'utilisent **pas**
+  `terrarover-sim` (le cycle de dev-dependency produirait deux versions incompatibles du cœur) :
+  ils utilisent de petits faux locaux.
+- `terrarover-hardware` compile sur PC (x86_64 Linux) : les pilotes de puces sont testés avec
+  `embedded-hal-mock` sans Raspberry Pi.
+- `#![forbid(unsafe_code)]` dans tous les crates ; aucune des dépendances retenues n'impose de
+  `unsafe` dans notre code.
+
+Arborescence cible :
+
+```text
+terrarover/
+├── Cargo.toml              # workspace (resolver 3, edition 2024), [workspace.dependencies]
+├── rustfmt.toml
+├── Cross.toml              # compilation croisée (ADR 0006)
+├── config/
+│   ├── terrarover.example.toml
+│   └── sim.toml
+├── deploy/
+│   └── terrarover.service  # unité systemd (ExecStartPre/ExecStopPost = terrarover stop)
+├── crates/
+│   ├── terrarover-core/
+│   │   ├── src/{lib.rs, units.rs, ports/, command.rs, event.rs, state.rs,
+│   │   │        modes/, kinematics.rs, safety.rs, head.rs, config.rs, rover.rs}
+│   │   └── tests/          # scénarios avec terrarover-sim
+│   ├── terrarover-hardware/
+│   │   └── src/{lib.rs, chips/{pca9685.rs, ads7830.rs}, drivetrain.rs, servo.rs,
+│   │            analog.rs, ultrasonic.rs, line.rs, buzzer.rs, leds.rs, camera.rs,
+│   │            emergency.rs, config.rs, builder.rs}
+│   ├── terrarover-sim/
+│   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs}
+│   ├── terrarover-remote/
+│   │   └── src/{lib.rs, freenove/{protocol.rs, command_server.rs, video_server.rs}}
+│   └── terrarover/
+│       └── src/{main.rs, config.rs, runtime.rs, observers.rs}
+└── docs/
+```
+
+## 4. Responsabilités des composants
+
+| Composant | Crate / module | Responsabilité |
+|---|---|---|
+| `Command` | `core::command` | Ordre élémentaire adressé au rover (donnée immuable). Seule porte d'entrée du cœur. |
+| `Rover` | `core::rover` | Façade : reçoit les `Command`, exécute un cycle (`tick`) : sûreté → lecture capteurs → mode → gouverneur → actionneurs → événements. Possède les ports. |
+| `RoverState` | `core::state` | Machine d'états du rover ; fonction de transition pure. |
+| `DriveMode` | `core::modes` | Stratégies de conduite (manuel, évitement, suivi de ligne, suivi de lumière) : calcul pur d'une consigne à partir d'un instantané capteurs. |
+| `HeadController` | `core::head` | Tête pan/tilt : limites logicielles, propriétaire courant (opérateur ou mode). |
+| `kinematics` | `core::kinematics` | Mélange « arcade » (avance + rotation) → vitesses des 4 roues (patinage). |
+| `safety` | `core::safety` | `Deadline` (timeouts de commande et de lien), `SpeedGovernor` (vitesse max, rampe d'accélération, jamais de rampe au freinage), filtre batterie ; `LoopWatchdog`, `Heartbeat` et `TripFlag` utilisés par le runtime et les adaptateurs PCA9685, **hors** `RoverPorts` (§ 9.1). |
+| `RoverEvent` / `RoverObserver` | `core::event` | Diffusion des changements d'état, télémétrie, alertes. |
+| Ports sortants | `core::ports` | Traits du § 5. |
+| `MonotonicClock` | `core::ports::clock` | Implémentation de `Clock` sur `std::time::Instant` (pas de matériel, utilisable partout). |
+| `IndicatorObserver` | `core::event` | **Seul propriétaire** des ports `Buzzer` et `LedStrip` : traduit les événements (états, alertes, demandes opérateur relayées par `RoverEvent::IndicatorRequested`) en signaux ; éteint buzzer et LED en `ShuttingDown` et à son `Drop`. Ses erreurs de port sont journalisées sans effet sur l'état du rover. |
+| `Pca9685` | `hardware::chips::pca9685` | Pilote de puce générique `embedded_hal::i2c::I2c` : init 50 Hz, écriture d'un canal, coupure globale. |
+| `Ads7830` | `hardware::chips::ads7830` | Pilote de puce générique : lecture d'une voie (8 bits) avec relecture bornée. |
+| `PcaDrivetrain` | `hardware::drivetrain` | `Drivetrain` sur PCA9685 (table des canaux, `Speed` → duty ±4095, vitesse nulle = frein, cache des dernières valeurs, invalidé après un déclenchement du `TripFlag` ou une écriture en échec). Relit le `TripFlag` avant chaque écriture et refuse d'écrire s'il est levé. Coupe les moteurs au `Drop`. |
+| `PcaServo` | `hardware::servo` | `Servo` sur un canal PCA9685 avec calibrage (centre, sens, bornes). Relit le `TripFlag` avant chaque écriture. |
+| `AdcBattery`, `AdcLightSensor` | `hardware::analog` | `BatteryMonitor` et `LightSensor` sur ADS7830 selon la version du PCB. |
+| `HcSr04` | `hardware::ultrasonic` | `DistanceSensor` : impulsion trigger, horodatage noyau des fronts echo (`gpiocdev`), timeout. |
+| `IrLineSensor` | `hardware::line` | `LineSensor` : 3 entrées, polarité configurable, anti-rebond. |
+| `GpioBuzzer` | `hardware::buzzer` | `Buzzer` sur GPIO17. |
+| `SpiWs2812` | `hardware::leds` | `LedStrip` : encodage des bits WS2812 sur SPI, ordre GRB. |
+| `RpicamCamera` | `hardware::camera` | `Camera` : processus enfant `rpicam-vid`, découpage MJPEG, dernière image seulement. Arrêt propre (`stop` et `Drop`) : SIGTERM via `rustix`, délai court, puis `kill` + `wait`. |
+| `PcaEmergencyStop` | `hardware::emergency` | `EmergencyStop` : descripteur I²C **dédié**, écrit `ALL_LED_OFF_H` (toutes sorties coupées). |
+| `HardwareBuilder` | `hardware::builder` | Construit et câble tous les adaptateurs depuis `HardwareConfig` (bus partagé, version du PCB, `TripFlag` transmis aux adaptateurs PCA9685) ; rend `RoverPorts`, `IndicatorPorts` et la caméra séparément. |
+| Adaptateurs simulés | `terrarover-sim` | Un équivalent par port, enregistrant les ordres reçus et rejouant des mesures. |
+| `SimWorld` / `SimWorldBuilder` | `sim::world` | Monde 2D (pose du rover, obstacles, ligne) alimentant les capteurs simulés à partir des ordres moteurs. |
+| `ManualClock` | `sim::clock` | Horloge avancée à la main par les tests (déterminisme). |
+| `FaultInjector` | `sim::fault` | Fait échouer un port au N-ième appel pour tester la sûreté. |
+| `FreenoveRemoteServer` | `remote::freenove` | Serveur TCP de commandes (1 client), traduction `CMD_*` ↔ `Command`/`RoverEvent`, signale la perte de lien. |
+| `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo. |
+| `runtime` | `terrarover::runtime` | Threads (contrôle, superviseur, réseau), canaux, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)`. |
+| `Supervisor` | `terrarover::runtime` | Surveille le battement ; au déclenchement : lève le `TripFlag`, `cut_all()`, envoie `Command::WatchdogTripped`, puis répète `cut_all()` à chaque période tant que le drapeau est levé. |
+| `SignalHandler` | `terrarover::runtime` | Transforme SIGINT/SIGTERM en `Command::Shutdown`. |
+| `LogObserver`, `ChannelObserver` | `terrarover::observers` | Journalisation `tracing` ; relais non bloquant des événements vers le thread réseau. |
+| `stop` (sous-commande) | `terrarover::main` | Coupe toutes les sorties PCA9685 hors processus principal (utilisée par `systemd`). |
+
+## 5. Ports et types du cœur
+
+### 5.1 Diagramme des ports
+
+```mermaid
+classDiagram
+    direction LR
+    class Drivetrain {
+        <<trait>>
+        +set_wheels(WheelSpeeds) Result
+        +brake() Result
+        +coast() Result
+    }
+    class Servo {
+        <<trait>>
+        +set_angle(Angle) Result
+        +release() Result
+    }
+    class DistanceSensor {
+        <<trait>>
+        +measure() Result~Option~Distance~~
+        +max_range() Distance
+    }
+    class LineSensor {
+        <<trait>>
+        +read() Result~LineReading~
+    }
+    class LightSensor {
+        <<trait>>
+        +read() Result~LightReading~
+    }
+    class BatteryMonitor {
+        <<trait>>
+        +voltage() Result~Voltage~
+    }
+    class Buzzer {
+        <<trait>>
+        +set_active(bool) Result
+    }
+    class LedStrip {
+        <<trait>>
+        +led_count() usize
+        +write(colors) Result
+    }
+    class Camera {
+        <<trait>>
+        +start(settings) Result
+        +stop() Result
+        +latest_frame() Option~Frame~
+    }
+    class Clock {
+        <<trait>>
+        +now() Timestamp
+    }
+    class EmergencyStop {
+        <<trait>>
+        +cut_all() Result
+    }
+    class RoverObserver {
+        <<trait>>
+        +on_event(event)
+    }
+    class DriveMode {
+        <<trait>>
+        +kind() ModeKind
+        +required_sensors() SensorSet
+        +controls_head() bool
+        +on_enter(now)
+        +step(input) ModeOutput
+    }
+    class Rover {
+        +new(ports, config) Result
+        +handle_command(command) Result
+        +tick() RoverStatus
+        +subscribe(observer)
+        +shutdown()
+    }
+    Rover o-- Drivetrain
+    Rover o-- Servo : pan, tilt
+    Rover o-- DistanceSensor
+    Rover o-- LineSensor
+    Rover o-- LightSensor
+    Rover o-- BatteryMonitor
+    Rover o-- Clock
+    Rover o-- EmergencyStop
+    Rover o-- RoverObserver : 0..*
+    Rover *-- DriveMode : mode actif
+    class IndicatorObserver {
+        +on_event(event)
+    }
+    RoverObserver <|.. IndicatorObserver
+    IndicatorObserver o-- Buzzer : optionnel, seul propriétaire
+    IndicatorObserver o-- LedStrip : optionnel, seul propriétaire
+```
+
+`Buzzer` et `LedStrip` ne sont **pas** possédés par `Rover` : seul `IndicatorObserver` les
+détient (ADR 0012). `Camera` n'est **pas** possédé par `Rover` : aucun mode actuel n'exploite l'image ; la caméra est
+consommée par le serveur vidéo. Un futur mode de vision recevra un `Arc<dyn Camera>` (voir § 11).
+
+### 5.2 Choix transverses
+
+- **Injection** : `Rover` reçoit ses ports en `Box<dyn Trait>` (structure `RoverPorts`) ; les
+  pilotes de puces de `terrarover-hardware` sont génériques sur les traits `embedded-hal`
+  (ADR 0008).
+- **Erreur commune** : tous les ports renvoient `Result<_, PortError>` (ADR 0008). Les adaptateurs
+  conservent la cause d'origine dans `source()`.
+- **`Send`** : tous les ports actionneurs/capteurs sont `Send` (déplacés dans le thread de
+  contrôle) ; `Clock`, `Camera` et `EmergencyStop` sont `Send + Sync` (partagés entre threads).
+- **Unités** : aucune primitive nue dans les signatures publiques du cœur.
+
+### 5.3 Unités (`terrarover_core::units`)
+
+Signatures à implémenter ; les corps sont laissés à `rust-senior-developer`.
+
+```rust
+//! Strongly typed physical quantities used across the rover domain.
+
+use std::time::Duration;
+
+/// Error returned when a raw value cannot be converted into a unit type.
+#[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum UnitError {
+    /// The value is NaN or infinite.
+    #[error("value is not a finite number")]
+    NotFinite,
+    /// The value lies outside the accepted range.
+    #[error("value {value} is outside the range {min}..={max}")]
+    OutOfRange {
+        /// Rejected value.
+        value: f32,
+        /// Inclusive lower bound.
+        min: f32,
+        /// Inclusive upper bound.
+        max: f32,
+    },
+}
+
+/// Normalized power ratio applied to a wheel or to the whole body, in `-1.0..=1.0`.
+///
+/// `1.0` is full power forward, `-1.0` full power backward, `0.0` no power.
+/// This is a ratio, not a velocity: the kit has no wheel encoders, so the
+/// actual ground speed depends on battery voltage, load and surface.
+///
+/// Newtype pattern: prevents mixing a speed with an angle or a raw duty cycle.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+pub struct Speed(f32);
+
+impl Speed {
+    /// No power.
+    pub const ZERO: Self = Self(0.0);
+    /// Full power forward.
+    pub const FULL_FORWARD: Self = Self(1.0);
+    /// Full power backward.
+    pub const FULL_BACKWARD: Self = Self(-1.0);
+
+    /// Creates a speed, clamping `ratio` into `-1.0..=1.0`; NaN becomes [`Speed::ZERO`].
+    pub fn from_ratio_saturating(ratio: f32) -> Self;
+    /// Returns the ratio in `-1.0..=1.0`.
+    pub fn ratio(self) -> f32;
+    /// Returns the absolute value of the ratio.
+    pub fn magnitude(self) -> f32;
+}
+
+/// Fallible conversion that rejects values outside `-1.0..=1.0`.
+impl TryFrom<f32> for Speed {
+    type Error = UnitError;
+    fn try_from(ratio: f32) -> Result<Self, Self::Error>;
+}
+
+/// Angle in degrees, relative to the mechanical center of a servo.
+///
+/// Convention: `0°` is the mounting center; positive pan turns the head to the
+/// left, positive tilt raises it (to be confirmed at calibration, see `docs/materiel.md`).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+pub struct Angle(f32);
+
+impl Angle {
+    /// The mechanical center.
+    pub const CENTER: Self = Self(0.0);
+    /// Creates an angle from degrees.
+    ///
+    /// # Errors
+    /// Returns [`UnitError::NotFinite`] if `degrees` is NaN or infinite.
+    pub fn from_degrees(degrees: f32) -> Result<Self, UnitError>;
+    /// Returns the angle in degrees.
+    pub fn degrees(self) -> f32;
+    /// Clamps the angle into `[min, max]`.
+    pub fn clamp(self, min: Angle, max: Angle) -> Self;
+}
+
+/// Distance stored in whole millimeters.
+///
+/// Millimeters keep `Eq`/`Ord`/`Hash` available and exceed the HC-SR04 resolution (~3 mm).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Distance(u32);
+
+impl Distance {
+    /// Creates a distance from millimeters.
+    pub const fn from_mm(mm: u32) -> Self;
+    /// Creates a distance from centimeters, saturating at `u32::MAX` millimeters
+    /// (implemented with `cm.saturating_mul(10)`, never overflows).
+    pub const fn from_cm(cm: u32) -> Self;
+    /// Returns the distance in millimeters.
+    pub const fn as_mm(self) -> u32;
+    /// Returns the distance in meters.
+    pub fn as_meters(self) -> f32;
+}
+
+/// Electric potential stored in whole millivolts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Voltage(u32);
+
+impl Voltage {
+    /// Creates a voltage from millivolts.
+    pub const fn from_millivolts(mv: u32) -> Self;
+    /// Creates a voltage from volts, rounding to the nearest millivolt.
+    ///
+    /// # Errors
+    /// Returns [`UnitError`] if `volts` is negative or not finite.
+    pub fn from_volts(volts: f32) -> Result<Self, UnitError>;
+    /// Returns the voltage in millivolts.
+    pub const fn as_millivolts(self) -> u32;
+    /// Returns the voltage in volts.
+    pub fn as_volts(self) -> f32;
+}
+
+/// Monotonic point in time, measured from an arbitrary origin chosen by the [`Clock`].
+///
+/// Unlike `std::time::Instant`, it can be built freely, which makes time-based
+/// logic deterministic in tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Timestamp(Duration);
+
+impl Timestamp {
+    /// Creates a timestamp from the time elapsed since the clock origin.
+    pub const fn from_elapsed(since_origin: Duration) -> Self;
+    /// Returns the time elapsed since the clock origin.
+    pub const fn elapsed(self) -> Duration;
+    /// Returns `self - earlier`, or zero if `earlier` is later than `self`.
+    pub fn saturating_since(self, earlier: Timestamp) -> Duration;
+    /// Returns `self + delta`, saturating at the maximum representable instant.
+    pub fn saturating_add(self, delta: Duration) -> Timestamp;
+}
+
+/// 24-bit color, channel order independent (the LED adapter reorders to GRB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Rgb {
+    /// Red intensity.
+    pub r: u8,
+    /// Green intensity.
+    pub g: u8,
+    /// Blue intensity.
+    pub b: u8,
+}
+```
+
+Le rapport cyclique PCA9685 (`Duty`, ±4095), le numéro de canal (`PwmChannel`, 0–15) et la
+largeur d'impulsion (`PulseWidth`, µs) sont des newtypes **de `terrarover-hardware`** : ce sont
+des détails matériels qui ne doivent pas fuir dans le cœur.
+
+### 5.4 Erreur des ports (`terrarover_core::ports`)
+
+```rust
+//! Driven ports: the hardware-agnostic interfaces the domain depends on.
+
+use std::{error::Error, time::Duration};
+
+/// Boxed underlying cause of a [`PortError`].
+pub type BoxedCause = Box<dyn Error + Send + Sync + 'static>;
+
+/// Error reported by any driven port.
+///
+/// Adapters map their own errors (I²C, GPIO, SPI, process) into one of these
+/// variants and keep the original error as the `source()`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PortError {
+    /// Communication with the device failed (bus error, NACK, I/O error).
+    #[error("communication with {device} failed")]
+    Communication {
+        /// Human-readable device name, e.g. `"pca9685"`.
+        device: &'static str,
+        /// Underlying cause.
+        #[source]
+        cause: BoxedCause,
+    },
+    /// The device did not answer in time.
+    #[error("{device} did not answer within {timeout:?}")]
+    Timeout {
+        /// Human-readable device name.
+        device: &'static str,
+        /// Time waited before giving up.
+        timeout: Duration,
+    },
+    /// The device returned inconsistent data (e.g. unstable ADC readings).
+    #[error("{device} returned invalid data: {reason}")]
+    InvalidData {
+        /// Human-readable device name.
+        device: &'static str,
+        /// Short explanation.
+        reason: &'static str,
+    },
+    /// The device is not available (not started, already released, process exited).
+    #[error("{device} is unavailable")]
+    Unavailable {
+        /// Human-readable device name.
+        device: &'static str,
+    },
+}
+```
+
+### 5.5 Ports actionneurs
+
+```rust
+use crate::units::{Angle, Rgb, Speed};
+
+/// Power applied to each of the four wheels.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct WheelSpeeds {
+    /// Front-left wheel.
+    pub front_left: Speed,
+    /// Rear-left wheel.
+    pub rear_left: Speed,
+    /// Front-right wheel.
+    pub front_right: Speed,
+    /// Rear-right wheel.
+    pub rear_right: Speed,
+}
+
+impl WheelSpeeds {
+    /// All wheels unpowered.
+    pub const STOPPED: Self;
+    /// Same speed for both wheels of each side (skid-steer drive).
+    pub const fn sides(left: Speed, right: Speed) -> Self;
+}
+
+/// Four-wheel drive train.
+///
+/// Implementations must be safe by default: dropping an implementation that
+/// controls real motors must stop them (RAII).
+pub trait Drivetrain: Send {
+    /// Applies a power ratio to each wheel.
+    ///
+    /// A zero speed **brakes** that wheel (both H-bridge inputs at full duty,
+    /// as the Freenove reference does); it never leaves the wheel free-wheeling.
+    /// Use [`Drivetrain::coast`] to release the wheels.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the command could not be delivered to the motors.
+    fn set_wheels(&mut self, speeds: WheelSpeeds) -> Result<(), PortError>;
+
+    /// Actively brakes every wheel (both H-bridge inputs high).
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the command could not be delivered to the motors.
+    fn brake(&mut self) -> Result<(), PortError>;
+
+    /// Removes power from every wheel (both H-bridge inputs low, free-wheeling).
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the command could not be delivered to the motors.
+    fn coast(&mut self) -> Result<(), PortError>;
+}
+
+/// Single hobby servo.
+///
+/// Calibration (center pulse, direction, pulse limits) belongs to the adapter:
+/// callers only deal with [`Angle`] relative to the mechanical center.
+pub trait Servo: Send {
+    /// Moves the servo to `angle`. Out-of-range angles are clamped by the adapter
+    /// to its calibrated mechanical limits.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the command could not be delivered.
+    fn set_angle(&mut self, angle: Angle) -> Result<(), PortError>;
+
+    /// Stops sending pulses so the servo no longer holds its position.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the command could not be delivered.
+    fn release(&mut self) -> Result<(), PortError>;
+}
+
+/// On/off sound emitter.
+pub trait Buzzer: Send {
+    /// Turns the buzzer on (`true`) or off (`false`).
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the output could not be driven.
+    fn set_active(&mut self, active: bool) -> Result<(), PortError>;
+}
+
+/// Addressable RGB LED strip.
+pub trait LedStrip: Send {
+    /// Number of LEDs in the strip.
+    fn led_count(&self) -> usize;
+
+    /// Displays `colors`; extra entries are ignored, missing ones are turned off.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the frame could not be sent.
+    fn write(&mut self, colors: &[Rgb]) -> Result<(), PortError>;
+}
+
+/// Last-resort actuator cut-off, independent from the control loop.
+///
+/// Implementations must use a path that does not share locks or handles with
+/// the regular actuator adapters, so that it still works if the control thread
+/// is stuck while holding them.
+pub trait EmergencyStop: Send + Sync {
+    /// Removes power from every actuator (motors and servos). Idempotent.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the cut-off command could not be delivered.
+    fn cut_all(&self) -> Result<(), PortError>;
+}
+```
+
+### 5.6 Ports capteurs, caméra et horloge
+
+```rust
+use std::sync::Arc;
+use crate::units::{Distance, Timestamp, Voltage};
+
+/// Range finder (ultrasonic on the reference kit).
+pub trait DistanceSensor: Send {
+    /// Performs one measurement, blocking at most for the echo timeout
+    /// derived from [`DistanceSensor::max_range`].
+    ///
+    /// Returns `Ok(None)` when no echo was received within range.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] on I/O failure, not on a missing echo.
+    fn measure(&mut self) -> Result<Option<Distance>, PortError>;
+
+    /// Largest distance the sensor reports.
+    fn max_range(&self) -> Distance;
+}
+
+/// State of the three line-tracking sensors; `true` means "line detected".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LineReading {
+    /// Left sensor.
+    pub left: bool,
+    /// Center sensor.
+    pub center: bool,
+    /// Right sensor.
+    pub right: bool,
+}
+
+/// Line-tracking sensor array.
+pub trait LineSensor: Send {
+    /// Reads the debounced state of the three sensors.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the inputs could not be read.
+    fn read(&mut self) -> Result<LineReading, PortError>;
+}
+
+/// Output of the two light sensors; a higher voltage means more light
+/// (to be confirmed, see `docs/materiel.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LightReading {
+    /// Left photoresistor.
+    pub left: Voltage,
+    /// Right photoresistor.
+    pub right: Voltage,
+}
+
+/// Pair of light sensors used by the light-following mode.
+pub trait LightSensor: Send {
+    /// Reads both sensors.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the converter could not be read.
+    fn read(&mut self) -> Result<LightReading, PortError>;
+}
+
+/// Battery voltage probe.
+pub trait BatteryMonitor: Send {
+    /// Returns the instantaneous battery voltage (unfiltered: motor current
+    /// causes sag, filtering is done by the domain).
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the converter could not be read.
+    fn voltage(&mut self) -> Result<Voltage, PortError>;
+}
+
+/// Encoding of a camera frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PixelFormat {
+    /// One JPEG image per frame.
+    Mjpeg,
+    /// Planar YUV 4:2:0 (the Y plane is a ready-to-use grayscale image).
+    Yuv420,
+}
+
+/// Requested capture settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraSettings {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Target frame rate.
+    pub frames_per_second: u32,
+    /// Output encoding.
+    pub format: PixelFormat,
+    /// Mirror horizontally.
+    pub horizontal_flip: bool,
+    /// Mirror vertically.
+    pub vertical_flip: bool,
+}
+
+/// Captured image. Cloning is cheap: pixel data is shared.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    /// Monotonically increasing frame number, used to detect dropped frames.
+    pub sequence: u64,
+    /// Capture time according to the rover clock.
+    pub captured_at: Timestamp,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Encoding of `data`.
+    pub format: PixelFormat,
+    /// Encoded bytes.
+    pub data: Arc<[u8]>,
+}
+
+/// Video source keeping only the most recent frame (bounded memory).
+///
+/// Methods take `&self` so that one camera can be shared between threads
+/// (e.g. video streaming and a future vision mode) behind an `Arc`.
+pub trait Camera: Send + Sync {
+    /// Starts capturing with `settings`, restarting the capture if already running.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the capture could not be started.
+    fn start(&self, settings: &CameraSettings) -> Result<(), PortError>;
+
+    /// Stops capturing and releases the sensor.
+    ///
+    /// # Errors
+    /// Returns [`PortError`] if the capture could not be stopped cleanly.
+    fn stop(&self) -> Result<(), PortError>;
+
+    /// Returns the most recent frame without blocking, or `None` if none was captured yet.
+    fn latest_frame(&self) -> Option<Frame>;
+}
+
+/// Monotonic time source. Injected so that every time-based rule is testable.
+pub trait Clock: Send + Sync {
+    /// Returns the current monotonic time.
+    fn now(&self) -> Timestamp;
+}
+```
+
+### 5.7 Commandes, événements et observateurs
+
+```rust
+use crate::{ports::WheelSpeeds, state::RoverState, units::*};
+
+/// Driving mode selectable by the operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ModeKind {
+    /// Operator drives directly.
+    Manual,
+    /// Cruise and steer away from obstacles using the range finder.
+    ObstacleAvoidance,
+    /// Follow a dark line with the IR sensors.
+    LineFollowing,
+    /// Steer towards the brighter side using the photoresistors.
+    LightFollowing,
+}
+
+/// Body-level driving request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DriveCommand {
+    /// Forward/backward power plus rotation power, mixed by `kinematics::mix_arcade`.
+    Arcade {
+        /// Forward (positive) or backward (negative) power.
+        throttle: Speed,
+        /// Counter-clockwise (positive) or clockwise (negative) rotation power.
+        turn: Speed,
+    },
+    /// Direct per-wheel control (used by the Freenove protocol).
+    Wheels(WheelSpeeds),
+}
+
+/// Pan/tilt orientation of the sensor head.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HeadPose {
+    /// Horizontal angle.
+    pub pan: Angle,
+    /// Vertical angle.
+    pub tilt: Angle,
+}
+
+/// Request sent to the rover by any driving adapter (Command pattern).
+///
+/// Commands are plain data: they can be queued, sent across threads, logged
+/// and replayed in tests.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Command {
+    /// Drive. Switches to [`ModeKind::Manual`] when the rover is idle or in an
+    /// autonomous mode: the operator always takes over.
+    Drive(DriveCommand),
+    /// Stop driving and return to idle.
+    Stop,
+    /// Switch to the given mode.
+    SetMode(ModeKind),
+    /// Orient the head (only honoured when the operator owns the head).
+    PointHead(HeadPose),
+    /// Turn the buzzer on or off (relayed to the indicator observer
+    /// through [`RoverEvent::IndicatorRequested`]).
+    SetBuzzer(bool),
+    /// Set every LED to one color (relayed like [`Command::SetBuzzer`]).
+    SetLeds(Rgb),
+    /// Proof of life from the operator; refreshes the link deadline.
+    Heartbeat,
+    /// The operator link was lost (emitted by the remote adapter).
+    LinkLost,
+    /// The loop watchdog cut the actuators (sent by the runtime supervisor on
+    /// the regular command channel); leads to `Halted(LoopStalled)`.
+    WatchdogTripped,
+    /// Immediately halt everything until [`Command::Resume`].
+    EmergencyStop,
+    /// Leave the halted state if the halt cause has cleared.
+    Resume,
+    /// Bring the rover to a safe state and end the control loop.
+    Shutdown,
+}
+
+/// Why a command was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CommandRejected {
+    /// The command is not valid in the current state.
+    #[error("command not allowed in the current state")]
+    NotAllowedInState,
+    /// The active mode currently owns the head.
+    #[error("the head is controlled by the active mode")]
+    HeadBusy,
+    /// The halt cause is still present.
+    #[error("the halt cause has not cleared")]
+    HaltCauseActive,
+}
+
+/// Reason for a safety intervention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SafetyTrip {
+    /// No fresh drive command within the manual command timeout.
+    CommandTimeout,
+    /// No command or heartbeat within the link timeout.
+    LinkTimeout,
+    /// The control loop missed its heartbeat (reported once
+    /// [`Command::WatchdogTripped`] is processed).
+    LoopStalled,
+    /// Filtered battery voltage under the critical threshold.
+    BatteryCritical,
+}
+
+/// Periodic snapshot for operators and logs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Telemetry {
+    /// Time of the snapshot.
+    pub at: Timestamp,
+    /// Current state.
+    pub state: RoverState,
+    /// Filtered battery voltage, if known.
+    pub battery: Option<Voltage>,
+    /// Last distance measured, if any.
+    pub distance: Option<Distance>,
+    /// Last line reading, if any.
+    pub line: Option<LineReading>,
+    /// Last light reading, if any.
+    pub light: Option<LightReading>,
+    /// Wheel powers actually applied.
+    pub wheels: WheelSpeeds,
+}
+
+/// Something noteworthy that happened inside the rover.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum RoverEvent {
+    /// The state machine changed state.
+    StateChanged {
+        /// Previous state.
+        from: RoverState,
+        /// New state.
+        to: RoverState,
+        /// Time of the transition.
+        at: Timestamp,
+    },
+    /// Periodic telemetry (throttled by configuration).
+    Telemetry(Telemetry),
+    /// Filtered battery voltage under the warning threshold.
+    BatteryLow(Voltage),
+    /// A command was refused.
+    CommandRejected {
+        /// The refused command.
+        command: Command,
+        /// Why it was refused.
+        reason: CommandRejected,
+    },
+    /// A safety rule intervened.
+    SafetyTripped(SafetyTrip),
+    /// The operator asked for an indicator change; handled by the indicator observer.
+    IndicatorRequested(IndicatorRequest),
+}
+
+/// Operator request for an indicator, forwarded unchanged to observers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum IndicatorRequest {
+    /// Buzzer on (`true`) or off (`false`).
+    Buzzer(bool),
+    /// Every LED set to this color.
+    Leds(Rgb),
+}
+
+/// Receives rover events (Observer pattern).
+///
+/// Called synchronously from the control loop: implementations must return
+/// quickly and never block (forward to a bounded channel with `try_send` if needed).
+pub trait RoverObserver: Send {
+    /// Handles one event.
+    fn on_event(&mut self, event: &RoverEvent);
+}
+```
+
+### 5.8 Stratégie de conduite (`terrarover_core::modes`)
+
+```rust
+use crate::{command::{DriveCommand, HeadPose, ModeKind}, ports::*, units::*};
+
+/// Which sensors a mode needs on each step; the rover reads only those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SensorSet {
+    /// Range finder.
+    pub distance: bool,
+    /// Line-tracking array.
+    pub line: bool,
+    /// Photoresistors.
+    pub light: bool,
+}
+
+/// Sensor values read during the current tick (`None` = not requested or read failed).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SensorSnapshot {
+    /// Range finder result; `Some(None)` means "measured, no echo".
+    pub distance: Option<Option<Distance>>,
+    /// Line-tracking result.
+    pub line: Option<LineReading>,
+    /// Photoresistor result.
+    pub light: Option<LightReading>,
+}
+
+/// Everything a mode may look at to decide; it never touches ports directly.
+#[derive(Debug, Clone, Copy)]
+pub struct ModeInput<'a> {
+    /// Current time.
+    pub now: Timestamp,
+    /// Sensors read this tick.
+    pub sensors: &'a SensorSnapshot,
+    /// Last commanded head pose.
+    pub head: HeadPose,
+    /// Latest operator drive command with its reception time (manual mode).
+    pub operator: Option<(DriveCommand, Timestamp)>,
+}
+
+/// Actuator intent produced by a mode, before the safety governor.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ModeOutput {
+    /// Requested wheel powers.
+    pub wheels: WheelSpeeds,
+    /// Requested head pose; `None` keeps the current pose.
+    pub head: Option<HeadPose>,
+}
+
+/// Driving behaviour (Strategy pattern). Implementations are pure computations:
+/// no I/O, no sleeping, time comes from [`ModeInput::now`].
+pub trait DriveMode: Send {
+    /// Identifies the mode.
+    fn kind(&self) -> ModeKind;
+
+    /// Sensors to read before each [`DriveMode::step`].
+    fn required_sensors(&self) -> SensorSet;
+
+    /// Whether this mode drives the head (operator `PointHead` commands are then rejected).
+    fn controls_head(&self) -> bool {
+        false
+    }
+
+    /// Called once when the mode becomes active, to reset internal timers.
+    fn on_enter(&mut self, now: Timestamp) {
+        let _ = now;
+    }
+
+    /// Computes the next actuator intent.
+    fn step(&mut self, input: &ModeInput<'_>) -> ModeOutput;
+}
+```
+
+Implémentations prévues (module `core::modes`), paramètres initiaux repris du code Freenove et
+normalisés (`duty / 4095`) puis exposés en configuration :
+
+| Stratégie | Capteurs | Tête | Comportement |
+|---|---|---|---|
+| `ManualMode` | aucun | opérateur | Applique la dernière `DriveCommand` ; vitesse nulle si absente. Le timeout est géré par `safety`, pas par le mode. |
+| `ObstacleAvoidanceMode` | distance | mode | Balaye la tête (−60°, 0°, +60°) avec temps de stabilisation, mémorise les 3 distances, avance lentement ou contourne selon des seuils (30/20/10 cm). Sans mesure valide : arrêt. |
+| `LineFollowingMode` | ligne | opérateur | Table de décision gauche/centre/droite ; ligne perdue : conserve la dernière consigne pendant `line_lost_timeout`, puis arrêt ; 3 capteurs actifs : arrêt. |
+| `LightFollowingMode` | lumière | opérateur | Tourne vers la photorésistance la plus éclairée, s'arrête si l'écart est sous un seuil. Seuils en `Voltage`, dépendants de la version du PCB. |
+
+La fabrique `modes::create(kind, &ModesConfig) -> Box<dyn DriveMode>` instancie la stratégie.
+
+### 5.9 Façade `Rover` (`terrarover_core::rover`)
+
+```rust
+use std::sync::Arc;
+
+/// Every port the rover needs, injected at construction.
+pub struct RoverPorts {
+    /// Four-wheel drive train.
+    pub drivetrain: Box<dyn Drivetrain>,
+    /// Horizontal head servo.
+    pub pan: Box<dyn Servo>,
+    /// Vertical head servo.
+    pub tilt: Box<dyn Servo>,
+    /// Range finder.
+    pub distance: Box<dyn DistanceSensor>,
+    /// Line-tracking array.
+    pub line: Box<dyn LineSensor>,
+    /// Photoresistors.
+    pub light: Box<dyn LightSensor>,
+    /// Battery probe.
+    pub battery: Box<dyn BatteryMonitor>,
+    /// Independent actuator cut-off.
+    pub emergency: Arc<dyn EmergencyStop>,
+    /// Time source.
+    pub clock: Arc<dyn Clock>,
+}
+
+/// Summary returned by each tick, used by the runtime to decide whether to continue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoverStatus {
+    /// State after the tick.
+    pub state: RoverState,
+    /// `true` once the rover has completed [`Command::Shutdown`].
+    pub finished: bool,
+}
+
+/// Error raised while building the rover.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoverError {
+    /// The configuration is inconsistent.
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// Initial safe positioning of the actuators failed.
+    #[error("actuator initialisation failed")]
+    Init(#[source] PortError),
+}
+
+/// Application facade of the rover: the single entry point used by the runtime.
+///
+/// Facade pattern: hides ports, state machine, modes and safety rules behind
+/// `handle_command` / `tick`. Owns its ports; dropping it brakes the motors (RAII).
+pub struct Rover { /* private fields */ }
+
+impl Rover {
+    /// Builds the rover, brakes the motors and centers the head.
+    ///
+    /// # Errors
+    /// Returns [`RoverError`] if the configuration is invalid or the actuators
+    /// cannot be put in a safe position.
+    pub fn new(ports: RoverPorts, config: RoverConfig) -> Result<Self, RoverError>;
+
+    /// Registers an observer notified of every [`RoverEvent`].
+    pub fn subscribe(&mut self, observer: Box<dyn RoverObserver>);
+
+    /// Applies a command immediately to the state machine and to the stored
+    /// intents (drive, head, mode). Never writes to an actuator: writes happen
+    /// only in [`Rover::tick`], which the runtime calls right after draining
+    /// the command channel. Indicator commands become
+    /// [`RoverEvent::IndicatorRequested`].
+    ///
+    /// # Errors
+    /// Returns [`CommandRejected`] if the command is not allowed now; a
+    /// [`RoverEvent::CommandRejected`] is emitted as well.
+    pub fn handle_command(&mut self, command: Command) -> Result<(), CommandRejected>;
+
+    /// Runs one control cycle. Never fails: port errors become state transitions
+    /// (`Halted(Fault)`) and events.
+    pub fn tick(&mut self) -> RoverStatus;
+
+    /// Current state.
+    pub fn state(&self) -> RoverState;
+
+    /// Brakes, centers then releases the head, and emits the transition to
+    /// `ShuttingDown` (the indicator observer turns buzzer and LEDs off).
+    /// Idempotent; also invoked by `Drop` on a best-effort basis.
+    pub fn shutdown(&mut self);
+}
+```
+
+## 6. Ressources partagées : la tête pan/tilt
+
+D'après le code Freenove, le télémètre est solidaire du servo pan (voir `materiel.md` § 4.3). La
+tête a donc un **propriétaire unique à chaque instant**, géré par `HeadController` :
+
+- si le mode actif répond `controls_head() == true` (évitement d'obstacles), il pilote la tête et
+  les `Command::PointHead` sont rejetées (`CommandRejected::HeadBusy`) ;
+- sinon l'opérateur la pilote ; en quittant un mode propriétaire, la tête revient au centre ;
+- `HeadController` applique des limites logicielles (`HeadLimits`) en plus du calibrage de
+  l'adaptateur.
+
+## 7. Flux de données
+
+### 7.1 Cycle de contrôle (`tick`, période nominale 50 ms)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant RT as runtime (thread contrôle)
+    participant RV as Rover
+    participant SF as safety
+    participant MD as DriveMode actif
+    participant SN as Ports capteurs
+    participant AC as Ports actionneurs
+    participant OB as RoverObserver
+
+    RT->>RV: handle_command(cmd) pour chaque Command reçue
+    RT->>RV: tick()
+    RV->>SF: vérifier Deadline commande/lien, batterie
+    alt règle de sûreté déclenchée
+        SF-->>RV: SafetyTrip
+        RV->>AC: brake()
+        RV->>OB: SafetyTripped, StateChanged
+    else état Active(mode)
+        RV->>SN: lire uniquement required_sensors()
+        SN-->>RV: SensorSnapshot
+        RV->>MD: step(ModeInput)
+        MD-->>RV: ModeOutput
+        RV->>SF: SpeedGovernor.limit(ModeOutput)
+        RV->>AC: set_wheels(), set_angle()
+        RV->>OB: Telemetry (limitée en fréquence)
+    end
+    RV-->>RT: RoverStatus
+    RT->>RT: heartbeat.beat(now) puis attente de l'échéance suivante
+```
+
+Règles du cycle :
+
+- **Lecture paresseuse** : seuls les capteurs requis par le mode sont lus (une mesure ultrason
+  coûte jusqu'à ~20 ms). La batterie est lue à part, toutes les `battery_period` (1 s).
+  L'intervalle minimal du HC-SR04 (≈ 60 ms, `materiel.md` § 6) dépasse la période de 50 ms :
+  `HcSr04` ne redéclenche pas avant ce délai.
+- **Erreurs capteurs** : une lecture en échec donne `None` dans l'instantané ; au-delà de
+  `max_consecutive_sensor_errors` (3), transition vers `Halted(Fault)`.
+- **Erreurs actionneurs** : immédiatement `Halted(Fault)`, tentative de `brake()`, puis
+  `EmergencyStop::cut_all()` si le freinage échoue.
+- **Gouverneur** : vitesse maximale, rampe d'accélération ; **le freinage et l'arrêt ne sont
+  jamais ralentis par la rampe**.
+- **Vitesse nulle = frein** : une roue à `Speed::ZERO` est freinée (les deux canaux à 4095,
+  comme Freenove), jamais laissée en roue libre ; seule la coupure d'urgence met en roue libre.
+- **Écritures** : seules `tick` (et `shutdown`/`Drop`) écrivent sur les actionneurs ;
+  `handle_command` ne modifie que l'état et les consignes.
+
+### 7.2 Pilotage manuel à distance
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CL as Client Freenove
+    participant RS as FreenoveRemoteServer
+    participant CH as canal Command (borné)
+    participant RT as runtime
+    participant RV as Rover
+
+    CL->>RS: ligne CMD_MOTOR avec 4 duty à 2000
+    RS->>RS: parse → Command::Drive(Wheels(0.49 ×4))
+    RS->>CH: try_send(Command)
+    RT->>CH: try_recv() (vidage à chaque cycle)
+    RT->>RV: handle_command(Drive)
+    Note over RV: Idle → Active(Manual), commande horodatée
+    RT->>RV: tick() → set_wheels
+    Note over CL,RS: le client se tait ou se déconnecte
+    RS->>CH: Command::LinkLost (fin de connexion ou timeout de lecture)
+    RT->>RV: handle_command(LinkLost)
+    RV->>RV: Active → Idle, brake()
+```
+
+## 8. Machine d'états du rover
+
+```mermaid
+stateDiagram-v2
+    [*] --> Booting
+    Booting --> Idle : actionneurs en position sûre
+    Booting --> [*] : échec d'initialisation, erreur Init
+
+    Idle --> Active : SetMode(kind) ou Drive (→ Manual)
+    Active --> Active : SetMode(autre kind)
+    Active --> Idle : Stop, LinkLost, CommandTimeout, LinkTimeout
+
+    Idle --> Halted : EmergencyStop, Fault, BatteryCritical, LoopStalled
+    Active --> Halted : EmergencyStop, Fault, BatteryCritical, LoopStalled
+    Halted --> Idle : Resume (cause disparue)
+    Halted --> Halted : WatchdogTripped (raison → LoopStalled)
+
+    Idle --> ShuttingDown : Shutdown
+    Active --> ShuttingDown : Shutdown
+    Halted --> ShuttingDown : Shutdown
+    ShuttingDown --> [*] : moteurs freinés, tête relâchée, LED éteintes
+
+    note right of Active
+        SetMode(kind) entre directement dans le mode demandé.
+        Drive ramène toujours en Manual.
+    end note
+
+    state Active {
+        Manual --> ObstacleAvoidance : SetMode
+        Manual --> LineFollowing : SetMode
+        Manual --> LightFollowing : SetMode
+        ObstacleAvoidance --> Manual : SetMode ou Drive
+        LineFollowing --> Manual : SetMode ou Drive
+        LightFollowing --> Manual : SetMode ou Drive
+    }
+```
+
+```rust
+/// Why the rover refuses to move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HaltReason {
+    /// Operator-requested emergency stop.
+    EmergencyStop,
+    /// An actuator failed or a sensor failed repeatedly.
+    Fault,
+    /// Filtered battery voltage under the critical threshold.
+    BatteryCritical,
+    /// The loop watchdog fired and cut the actuators.
+    LoopStalled,
+}
+
+/// Rover lifecycle (State pattern, enum flavour).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RoverState {
+    /// Actuators being put in a safe position.
+    Booting,
+    /// Safe and stationary, waiting for orders.
+    Idle,
+    /// Driving with the given mode.
+    Active(ModeKind),
+    /// Stopped until `Resume` and the cause has cleared.
+    Halted(HaltReason),
+    /// Final safe-state sequence in progress.
+    ShuttingDown,
+}
+```
+
+Règles complémentaires :
+
+- `Resume` depuis `Halted(BatteryCritical)` n'est accepté que si la tension filtrée dépasse le
+  seuil critique **plus une hystérésis** ; depuis `Halted(Fault)`, seulement si un `brake()` de
+  test réussit.
+- Une `Drive` dans un mode autonome repasse en `Manual` : l'opérateur reprend toujours la main.
+- `WatchdogTripped` mène à `Halted(LoopStalled)` **sans écriture d'actionneur** (la coupure est
+  déjà faite et le `TripFlag` refuserait l'écriture). `Resume` depuis `Halted(LoopStalled)` est
+  accepté ; le runtime abaisse alors le `TripFlag` avant le `tick` suivant (§ 9.1).
+- `WatchdogTripped` **prime sur toute autre raison d'arrêt** : reçue en `Halted(Fault)`,
+  `Halted(EmergencyStop)` ou `Halted(BatteryCritical)`, elle remplace la raison par
+  `LoopStalled` ; elle est ignorée en `ShuttingDown`. Sinon, un cycle engagé au moment de la
+  coupure (écriture refusée par le `TripFlag` → `Halted(Fault)`) laisserait le rover bloqué :
+  le `brake()` de test exigé par `Resume` depuis `Fault` serait refusé tant que le drapeau est
+  levé, et le drapeau n'est abaissé que par un `Resume` depuis `LoopStalled`. Une panne réelle
+  réapparaît au cycle suivant le `Resume` et ramène en `Halted(Fault)`.
+- `Booting` n'existe que pendant `Rover::new` : un échec y est rendu comme `RoverError::Init`
+  (le binaire appelle alors `cut_all()` et s'arrête) au lieu d'un état `Halted`.
+- La fonction de transition `RoverState::on(self, Trigger) -> Transition` est pure et testée de
+  manière exhaustive (toutes paires état × déclencheur).
+
+## 9. Arrêt sûr
+
+Défense en profondeur, de la plus fine à la plus grossière (ADR 0007) :
+
+| Couche | Déclencheur | Action | Où |
+|---|---|---|---|
+| 1. Timeout de commande | `Active(Manual)` sans `Drive` depuis `command_timeout` (500 ms) | `brake()`, → `Idle` | `core::safety::Deadline` |
+| 2. Perte de lien | `LinkLost` ou rien reçu depuis `link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
+| 3. Batterie critique | tension filtrée (médiane glissante) < seuil pendant `battery_grace` | `brake()`, → `Halted(BatteryCritical)` | `core::safety` |
+| 4. Watchdog de boucle | battement absent depuis `loop_watchdog_timeout` (250 ms = 5 cycles) | `TripFlag` levé, `EmergencyStop::cut_all()` via un descripteur I²C dédié, répété tant que le drapeau est levé ; `Command::WatchdogTripped` → `Halted(LoopStalled)` | thread superviseur (bin) + `core::safety` + adaptateurs PCA9685 (ADR 0011) |
+| 5. RAII | `Drop` de `Rover` puis de `PcaDrivetrain` (fin normale, panique avec déroulement) | `brake()` puis coupure des canaux moteurs | core + hardware |
+| 6. Signaux | SIGINT / SIGTERM | `Command::Shutdown` → séquence d'arrêt, `join` | bin |
+| 7. systemd | arrêt du service, plantage, SIGKILL, OOM | `ExecStopPost=terrarover stop` ; `ExecStartPre=terrarover stop` au démarrage | `deploy/terrarover.service` |
+
+**Risque résiduel** : le PCA9685 conserve ses sorties si le Pi plante (noyau figé, coupure du
+Pi seul) ; le watchdog matériel du SoC redémarre le Pi mais ne réinitialise pas le PCA9685, d'où
+`ExecStartPre`. Une coupure réellement indépendante exigerait la broche `OE` du PCA9685 reliée à
+un GPIO (**à vérifier**, `materiel.md` § 10).
+
+`panic = "unwind"` est **obligatoire** dans le profil `release` : avec `abort`, aucun `Drop` ne
+s'exécute.
+
+### 9.1 Watchdog de boucle
+
+Décision : ADR 0011. Les types partagés vivent dans `core::safety` mais **ne font pas partie de
+`RoverPorts`** : le `Rover` apprend le déclenchement uniquement par `Command::WatchdogTripped`.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant CT as thread contrôle
+    participant HB as Heartbeat
+    participant SV as thread superviseur
+    participant TF as TripFlag
+    participant AD as PcaDrivetrain / PcaServo
+    participant ES as PcaEmergencyStop (fd I²C dédié)
+    participant CH as canal Command
+
+    loop toutes les 50 ms
+        CT->>HB: beat(now)
+    end
+    Note over CT: blocage (bogue, boucle infinie, verrou du bus tenu en espace utilisateur)
+    SV->>HB: last()
+    SV->>SV: LoopWatchdog.is_stalled(now, last)
+    SV->>TF: raise()
+    SV->>ES: cut_all() (ALL_LED_OFF_H = 0x10)
+    SV->>CH: try_send(WatchdogTripped), réessayé si canal plein (abandon si déconnecté)
+    loop tant que le drapeau est levé, toutes les 50 ms
+        SV->>ES: cut_all()
+    end
+    Note over AD: avant chaque écriture : is_raised() ? alors refus (PortError Unavailable)
+    CT->>CH: la boucle reprend, vide le canal
+    CT->>CT: handle_command(WatchdogTripped) → Halted(LoopStalled), aucune écriture
+    Note over CT: plus tard : Resume accepté → le runtime appelle TripFlag.clear()
+    SV->>TF: is_raised() faux → fin des coupures répétées
+```
+
+Les deux parades sont cumulées parce qu'aucune ne suffit seule :
+
+- **Relecture du drapeau par l'adaptateur** : `PcaDrivetrain` et `PcaServo` lisent le
+  `TripFlag` juste avant chaque transaction I²C ; une fois le drapeau levé, toute nouvelle
+  écriture est refusée. Reste une fenêtre « drapeau lu, puis coupure, puis écriture ».
+- **Coupure répétée par le superviseur** : cette fenêtre est refermée au plus une période
+  superviseur plus tard (50 ms), car `cut_all()` est réécrit tant que le drapeau est levé (une
+  écriture normale `LEDn_OFF_H` < `0x10` efface le bit de coupure du canal concerné).
+- **Cache des canaux** : `PcaDrivetrain` n'écrit que les canaux modifiés. Une coupure faite par
+  un autre écrivain (superviseur, `terrarover stop`) rend ce cache faux : une consigne identique
+  à la précédente ne serait pas réécrite et la roue resterait coupée alors que la télémétrie la
+  dit freinée ou alimentée. L'adaptateur invalide donc son cache quand le compteur de
+  déclenchements du `TripFlag` a changé depuis sa dernière écriture, et après toute écriture en
+  échec (état réel du registre inconnu).
+
+```rust
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::Duration;
+use crate::units::Timestamp;
+
+/// Flag raised by the loop watchdog when it cuts the actuators.
+///
+/// Shared (`Arc`) by the supervisor (raises it), the PCA9685 adapters (check it
+/// before every write) and the runtime (clears it once `Resume` is accepted).
+/// It is deliberately not part of `RoverPorts`.
+#[derive(Debug, Default)]
+pub struct TripFlag {
+    raised: AtomicBool,
+    /// Incremented on every `raise`; lets adapters detect an external cut-off
+    /// and invalidate their register cache.
+    trips: AtomicU64,
+}
+
+impl TripFlag {
+    /// Raises the flag and increments the trip counter (`SeqCst`: must be
+    /// visible before the cut-off write).
+    pub fn raise(&self);
+    /// Lowers the flag.
+    pub fn clear(&self);
+    /// Returns `true` while the flag is raised.
+    pub fn is_raised(&self) -> bool;
+    /// Number of times the flag has been raised since creation.
+    pub fn trip_count(&self) -> u64;
+}
+
+/// Time of the last completed control cycle, written by the control thread.
+///
+/// Stored as nanoseconds since the clock origin (`u64` covers ~584 years).
+/// The supervisor starts checking only after the first beat, so that a slow
+/// start-up (`Rover::new`, hardware initialisation) does not trip it.
+#[derive(Debug, Default)]
+pub struct Heartbeat(AtomicU64);
+
+impl Heartbeat {
+    /// Records a beat at `now`.
+    pub fn beat(&self, now: Timestamp);
+    /// Returns the time of the last beat.
+    pub fn last(&self) -> Timestamp;
+}
+
+/// Pure stall detection, testable with constructed timestamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopWatchdog {
+    timeout: Duration,
+}
+
+impl LoopWatchdog {
+    /// Creates a watchdog that fires when no beat happened for `timeout`.
+    pub const fn new(timeout: Duration) -> Self;
+    /// Returns `true` if `now - last_beat` exceeds the timeout.
+    pub fn is_stalled(&self, now: Timestamp, last_beat: Timestamp) -> bool;
+}
+```
+
+Limite : le descripteur dédié contourne les verrous **en espace utilisateur** (`Mutex` du bus
+partagé), pas le verrou de l'adaptateur I²C du noyau. Si le bus lui-même est figé (SDA tenue
+basse, transfert noyau bloqué), `cut_all()` échoue ou attend aussi : seule une coupure matérielle
+(broche `OE`, § 9) couvre ce cas.
+
+### 9.2 Arrêt du processus
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant OS as systemd / terminal
+    participant MN as thread principal
+    participant CT as thread contrôle
+    participant RV as Rover
+    participant DT as PcaDrivetrain
+
+    OS->>MN: SIGTERM
+    MN->>CT: Command::Shutdown
+    CT->>RV: handle_command(Shutdown) puis tick()
+    RV->>DT: brake()
+    RV->>RV: tête au centre puis release(), StateChanged vers ShuttingDown (IndicatorObserver éteint LED et buzzer)
+    RV-->>CT: RoverStatus { finished: true }
+    CT->>CT: drop(Rover) → drop(PcaDrivetrain) → canaux moteurs à 0
+    CT-->>MN: join()
+    MN->>MN: arrêt caméra (drop : SIGTERM, délai, puis kill + wait), fermeture réseau
+    MN-->>OS: code de sortie
+    OS->>OS: ExecStopPost = terrarover stop
+```
+
+En cas de panique du thread de contrôle, le déroulement exécute les mêmes `Drop` ; le thread
+principal détecte l'erreur au `join`, déclenche `cut_all()` par sécurité et sort en erreur.
+Aucun `Drop` de la chaîne ne doit paniquer (erreurs ignorées et journalisées) : une panique
+pendant le déroulement provoque un `abort` et interrompt les `Drop` suivants.
+
+### 9.3 Points tranchés (anciennement ouverts)
+
+Décisions de l'utilisateur, 2026-12-07 :
+
+| # | Question | Décision | Trace |
+|---|---|---|---|
+| 1 | Course entre la coupure et un cycle en cours | Les deux parades : l'adaptateur moteur (et servo) relit le `TripFlag` avant chaque écriture **et** le superviseur répète `cut_all()` tant que le drapeau est levé | § 9.1, ADR 0011 |
+| 2 | Comment le `Rover` apprend le déclenchement | `Command::WatchdogTripped` envoyée par le superviseur sur le canal de commandes existant ; pas de `Heartbeat` ni de drapeau dans `RoverPorts` | § 5.7, § 8, ADR 0011 |
+| 3 | Propriété du buzzer et des LED | Seul `IndicatorObserver` possède `Buzzer` et `LedStrip` ; retirés de `RoverPorts` ; `SetBuzzer`/`SetLeds` passent par `RoverEvent::IndicatorRequested` | § 5.1, § 5.7, § 5.9, ADR 0012 |
+| 4 | Arrêt de la caméra | Arrêt propre : SIGTERM, délai court, puis `kill` + `wait` ; dépendance `rustix` (pas d'`unsafe`) | § 11, ADR 0005 |
+
+## 10. Concurrence, temps et mémoire
+
+Modèle synchrone à threads (ADR 0003) :
+
+| Thread | Rôle | Cadence | Communication |
+|---|---|---|---|
+| `main` | Construction, signaux (`signal-hook`), `join` | événementielle | envoie `Shutdown` |
+| `control` | Possède `Rover` ; vide le canal, `tick()`, battement | 50 ms, échéances absolues (pas de dérive) | `Receiver<Command>` ; observateurs |
+| `supervisor` | `LoopWatchdog` sur le battement ; coupure répétée tant que le drapeau est levé | 50 ms | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Command>` (`WatchdogTripped`) |
+| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout | E/S bloquantes | `SyncSender<Command>` ; `Receiver<RoverEvent>` |
+| `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<dyn Camera>` |
+| `camera-reader` | Lecture de `rpicam-vid` (stdout), découpage JPEG | fps caméra | emplacement unique « dernière image » |
+| processus `rpicam-vid` | Capture et encodage MJPEG | 15 fps | tube stdout |
+
+- Canaux **bornés** (`std::sync::mpsc::sync_channel`) ; les producteurs utilisent `try_send` :
+  le thread de contrôle n'est jamais bloqué par le réseau, et inversement.
+- Budget d'un cycle de 50 ms (estimations à mesurer) : ultrason ≤ 20 ms, écriture des 8 canaux
+  moteurs en une transaction auto-incrémentée ≈ 3 ms à 100 kHz (< 1 ms à 400 kHz), servos ≈ 1 ms,
+  ADC ≈ 0,5 ms par voie. L'adaptateur moteur n'écrit que les canaux modifiés.
+- Mémoire : cible < 32 Mo de RSS pour `terrarover` (à mesurer), images de ≈ 15–30 Ko partagées
+  par `Arc<[u8]>`, au plus 2 images vivantes. Pas d'allocation dans le chemin chaud du cycle
+  hors événements.
+- Option ultérieure : priorité temps réel (`SCHED_FIFO`) pour `control`, nécessite
+  `CAP_SYS_NICE` ; non retenue au départ.
+
+## 11. Caméra sur Zero 2 W
+
+Choix (ADR 0005) : processus enfant `rpicam-vid` en MJPEG 400 × 300 à 15 fps vers stdout,
+découpé par marqueurs JPEG `FFD8`/`FFD9` dans `RpicamCamera`.
+
+- **Isolation** : un plantage de la pile caméra ne touche pas la boucle de contrôle.
+- **Coût CPU** : encodage MJPEG par le VideoCore (encodeur matériel des Pi ≤ 4, **à confirmer**
+  sur Zero 2 W) ; aucun décodage côté Rust pour le streaming.
+- **Mémoire bornée** : une seule image conservée, les anciennes sont abandonnées.
+- **RAII** : `Drop` de `RpicamCamera` arrête proprement le processus enfant : SIGTERM (`rustix::process::kill_process`, sans `unsafe`) pour que `rpicam-vid` libère la caméra, attente bornée (`stop_grace`, 500 ms par défaut, par `try_wait`), puis `kill` + `wait` (ADR 0005).
+- **Vision future** (suivi de ligne par caméra, détection) : demander `PixelFormat::Yuv420` à
+  faible résolution (160 × 120) et utiliser directement le plan Y (niveaux de gris) sans décodage,
+  dans un thread dédié limité à un cœur. Le streaming simultané imposerait alors un encodage JPEG
+  logiciel à fréquence réduite, ou une réévaluation de l'ADR 0005 (`libcamera-rs`). Pas d'OpenCV
+  (empreinte et compilation croisée).
+
+## 12. Configuration
+
+Un fichier TOML unique, lu par le binaire puis découpé en `RoverConfig` (cœur, comportement) et
+`HardwareConfig` (matériel). Les valeurs matérielles viennent de `materiel.md`.
+
+```toml
+[board]
+pcb_version = 1              # 1 ou 2 : référence ADC et pont diviseur (materiel.md § 5)
+connect_version = 2          # seule la v2 (LED SPI) est prise en charge
+i2c_bus = "/dev/i2c-1"
+gpio_chip = "/dev/gpiochip0"
+spi_device = "/dev/spidev0.0"
+
+[motors]                     # canaux (avant, arrière)
+front_left = [1, 0]
+rear_left = [2, 3]
+front_right = [7, 6]
+rear_right = [5, 4]
+
+[servos.pan]
+channel = 8
+center_pulse_us = 1389       # 2500 − int((90 + 10) / 0.09), materiel.md § 4.3
+inverted = true
+min_angle_deg = -80.0
+max_angle_deg = 80.0
+
+[servos.tilt]
+channel = 9
+center_pulse_us = 1611       # 500 + int((90 + 10) / 0.09)
+inverted = false
+min_angle_deg = -20.0
+max_angle_deg = 70.0
+
+[ultrasonic]
+trigger_gpio = 27
+echo_gpio = 22
+max_range_mm = 3000
+
+[line]
+gpios = [14, 15, 23]         # gauche, centre, droite
+active_low = false           # à confirmer
+
+[camera]
+width = 400
+height = 300
+fps = 15
+
+[control]
+period_ms = 50
+command_timeout_ms = 500
+link_timeout_ms = 2000
+require_heartbeat = false    # le client Freenove n'envoie pas de heartbeat
+loop_watchdog_timeout_ms = 250
+max_speed = 0.8
+max_accel_per_s = 2.0
+
+[battery]
+period_ms = 1000
+warning_mv = 6800            # à définir selon le pack (materiel.md § 10)
+critical_mv = 6400
+hysteresis_mv = 200
+
+[remote]
+command_port = 5000
+video_port = 8000
+```
+
+Différence Pi 3 / Zero 2 W : aucune dans le code ; seules la résolution/fps caméra et
+éventuellement `period_ms` peuvent être ajustées par fichier (`config/zero2w.toml`).
+
+Remarque sur le client Freenove : s'il n'émet pas d'ordre tant qu'une touche reste enfoncée
+(**à vérifier**), `command_timeout_ms` arrêtera le rover pendant l'appui ; il faut alors
+l'augmenter et s'appuyer sur la perte de lien. Un client maison enverra ses ordres à 10 Hz.
+
+## 13. Stratégie de test
+
+| Niveau | Où | Outils |
+|---|---|---|
+| Unitaire, cœur | `#[cfg(test)]` dans chaque module de `terrarover-core` | faux locaux, `Timestamp` construits |
+| Transitions d'états | `core::state` | table exhaustive état × déclencheur |
+| Scénarios | `crates/terrarover-core/tests/` | `terrarover-sim` : `ManualClock`, `SimWorld`, `FaultInjector` (ex. « obstacle à 25 cm → contournement », « bus I²C en panne → Halted(Fault) + cut_all », « WatchdogTripped → Halted(LoopStalled) sans écriture, puis Resume → TripFlag abaissé ») |
+| Pilotes de puces | `terrarover-hardware` `#[cfg(test)]` | `embedded-hal-mock` (transactions I²C attendues octet par octet) |
+| Protocole | `terrarover-remote` | analyse/encodage de lignes `CMD_*` sans réseau |
+| Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
+
+## 14. Évolutions prévues
+
+- Protocole maison (heartbeat, acquittements) à côté du protocole Freenove (nouvel adaptateur
+  entrant, aucun changement du cœur).
+- Mode de vision (`DriveMode` recevant des caractéristiques d'image calculées hors du cycle).
+- Navigation (planification) au-dessus des modes : nouveau module du cœur, mêmes ports.
