@@ -4,6 +4,7 @@
 - **Date** : 2026-12-07
 - **Décideurs** : utilisateur, sur proposition de software-architect
 - **Complète** : ADR 0007 (couche 4)
+- **Amendé par ADR 0013**
 
 ## Contexte
 

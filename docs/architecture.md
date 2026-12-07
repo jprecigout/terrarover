@@ -121,21 +121,30 @@ terrarover/
 │   └── terrarover.service  # unité systemd (ExecStartPre/ExecStopPost = terrarover stop)
 ├── crates/
 │   ├── terrarover-core/
-│   │   ├── src/{lib.rs, units.rs, ports/, command.rs, event.rs, state.rs,
-│   │   │        modes/, kinematics.rs, safety.rs, head.rs, config.rs, rover.rs}
+│   │   ├── src/{lib.rs, units.rs, command.rs, state.rs, kinematics.rs, safety.rs,
+│   │   │        head.rs, config.rs, rover.rs,
+│   │   │        ports/{mod.rs, actuators.rs, sensors.rs, camera.rs, clock.rs},
+│   │   │        event/{mod.rs, indicator.rs},
+│   │   │        modes/{mod.rs, manual.rs, obstacle.rs, line.rs, light.rs}}
 │   │   └── tests/          # scénarios avec terrarover-sim
 │   ├── terrarover-hardware/
 │   │   └── src/{lib.rs, chips/{pca9685.rs, ads7830.rs}, drivetrain.rs, servo.rs,
 │   │            analog.rs, ultrasonic.rs, line.rs, buzzer.rs, leds.rs, camera.rs,
 │   │            emergency.rs, config.rs, builder.rs}
 │   ├── terrarover-sim/
-│   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs}
+│   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs,
+│   │            observer.rs}
 │   ├── terrarover-remote/
 │   │   └── src/{lib.rs, freenove/{protocol.rs, command_server.rs, video_server.rs}}
 │   └── terrarover/
 │       └── src/{main.rs, config.rs, runtime.rs, observers.rs}
 └── docs/
 ```
+
+**État d'avancement** : le workspace ne contient pour l'instant que `terrarover-core` et
+`terrarover-sim` (membres déclarés dans le `Cargo.toml` racine) ; `terrarover-hardware`,
+`terrarover-remote` et le binaire `terrarover` seront ajoutés aux étapes suivantes. Le profil
+`release` (ADR 0006, dont `panic = "unwind"`) est déjà en place.
 
 ## 4. Responsabilités des composants
 
@@ -151,7 +160,7 @@ terrarover/
 | `RoverEvent` / `RoverObserver` | `core::event` | Diffusion des changements d'état, télémétrie, alertes. |
 | Ports sortants | `core::ports` | Traits du § 5. |
 | `MonotonicClock` | `core::ports::clock` | Implémentation de `Clock` sur `std::time::Instant` (pas de matériel, utilisable partout). |
-| `IndicatorObserver` | `core::event` | **Seul propriétaire** des ports `Buzzer` et `LedStrip` : traduit les événements (états, alertes, demandes opérateur relayées par `RoverEvent::IndicatorRequested`) en signaux ; éteint buzzer et LED en `ShuttingDown` et à son `Drop`. Ses erreurs de port sont journalisées sans effet sur l'état du rover. |
+| `IndicatorObserver` | `core::event` (fichier `event/indicator.rs`, avec `IndicatorPorts`) | **Seul propriétaire** des ports `Buzzer` et `LedStrip` : traduit les événements (états, alertes, demandes opérateur relayées par `RoverEvent::IndicatorRequested`) en signaux ; éteint buzzer et LED en `ShuttingDown` et à son `Drop`. Ses erreurs de port sont journalisées sans effet sur l'état du rover. |
 | `Pca9685` | `hardware::chips::pca9685` | Pilote de puce générique `embedded_hal::i2c::I2c` : init 50 Hz, écriture d'un canal, coupure globale. |
 | `Ads7830` | `hardware::chips::ads7830` | Pilote de puce générique : lecture d'une voie (8 bits) avec relecture bornée. |
 | `PcaDrivetrain` | `hardware::drivetrain` | `Drivetrain` sur PCA9685 (table des canaux, `Speed` → duty ±4095, vitesse nulle = frein, cache des dernières valeurs, invalidé après un déclenchement du `TripFlag` ou une écriture en échec). Relit le `TripFlag` avant chaque écriture et refuse d'écrire s'il est levé. Coupe les moteurs au `Drop`. |
@@ -167,7 +176,9 @@ terrarover/
 | Adaptateurs simulés | `terrarover-sim` | Un équivalent par port, enregistrant les ordres reçus et rejouant des mesures. |
 | `SimWorld` / `SimWorldBuilder` | `sim::world` | Monde 2D (pose du rover, obstacles, ligne) alimentant les capteurs simulés à partir des ordres moteurs. |
 | `ManualClock` | `sim::clock` | Horloge avancée à la main par les tests (déterminisme). |
-| `FaultInjector` | `sim::fault` | Fait échouer un port au N-ième appel pour tester la sûreté. |
+| `FaultInjector` | `sim::fault` | Fait échouer un port à partir du N-ième appel (`fail_from_call`, `fail_always`, `heal`) pour tester la sûreté. |
+| `SimDrivetrain`, `SimServo`, `SimEmergencyStop` | `sim::actuators` | Carte PWM simulée (`BoardSnapshot`) reproduisant ce dont dépend la sûreté : cache des canaux moteurs invalidé par `trip_count()` ou après une écriture en échec, écritures refusées tant que le `TripFlag` est levé, coupure qui contourne le cache. |
+| `EventRecorder` | `sim::observer` | Observateur de test qui enregistre tous les `RoverEvent`. |
 | `FreenoveRemoteServer` | `remote::freenove` | Serveur TCP de commandes (1 client), traduction `CMD_*` ↔ `Command`/`RoverEvent`, signale la perte de lien. |
 | `VideoServer` | `remote::freenove::video_server` | Envoie la dernière image MJPEG (préfixe longueur `u32` LE) au client vidéo. |
 | `runtime` | `terrarover::runtime` | Threads (contrôle, superviseur, réseau), canaux, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)`. |
@@ -994,10 +1005,17 @@ normalisés (`duty / 4095`) puis exposés en configuration :
 |---|---|---|---|
 | `ManualMode` | aucun | opérateur | Applique la dernière `DriveCommand` ; vitesse nulle si absente. Le timeout est géré par `safety`, pas par le mode. |
 | `ObstacleAvoidanceMode` | distance | mode | Balaye la tête (−60°, 0°, +60°) avec temps de stabilisation, mémorise les 3 distances, avance lentement ou contourne selon des seuils (30/20/10 cm). Sans mesure valide : arrêt. |
-| `LineFollowingMode` | ligne | opérateur | Table de décision gauche/centre/droite ; ligne perdue : conserve la dernière consigne pendant `line_lost_timeout`, puis arrêt ; 3 capteurs actifs : arrêt. |
+| `LineFollowingMode` | ligne | opérateur | Table de décision gauche/centre/droite ; ligne perdue : conserve la dernière consigne pendant `line_lost_timeout`, puis arrêt ; 3 capteurs actifs : arrêt. Écart assumé vis-à-vis de Freenove : le virage **serré** est donné quand un capteur extérieur voit la ligne **seul** (ligne la plus éloignée du centre), le virage normal pour « extérieur + centre ». |
 | `LightFollowingMode` | lumière | opérateur | Tourne vers la photorésistance la plus éclairée, s'arrête si l'écart est sous un seuil. Seuils en `Voltage`, dépendants de la version du PCB. |
 
 La fabrique `modes::create(kind, &ModesConfig) -> Box<dyn DriveMode>` instancie la stratégie.
+
+Précisions d'implémentation (`core::modes::obstacle`) : balayage centre → gauche → centre →
+droite (`scan_angle` = 60°, `settle_time` = 200 ms par position) ; une mesure n'est retenue
+qu'après le temps de stabilisation, une absence d'écho vaut « dégagé ». Décision : centre
+< 10 cm → recul ; centre < 30 cm → rotation sur place vers le côté le plus dégagé ; gauche
+(resp. droite) < 20 cm → rotation vers la droite (resp. la gauche) ; sinon avance lente.
+`LightFollowingMode` ne fait que tourner sur place (pas d'avance), conformément au tableau.
 
 ### 5.9 Façade `Rover` (`terrarover_core::rover`)
 
@@ -1065,10 +1083,13 @@ impl Rover {
     pub fn subscribe(&mut self, observer: Box<dyn RoverObserver>);
 
     /// Applies a command immediately to the state machine and to the stored
-    /// intents (drive, head, mode). Never writes to an actuator: writes happen
-    /// only in [`Rover::tick`], which the runtime calls right after draining
+    /// intents (drive, head, mode). Does not write to the actuators: writes
+    /// happen in [`Rover::tick`], which the runtime calls right after draining
     /// the command channel. Indicator commands become
     /// [`RoverEvent::IndicatorRequested`].
+    ///
+    /// Single exception: `Resume` from `Halted(Fault)` performs a test
+    /// `brake()` (a safe write) to check that the fault has cleared.
     ///
     /// # Errors
     /// Returns [`CommandRejected`] if the command is not allowed now; a
@@ -1081,6 +1102,12 @@ impl Rover {
 
     /// Current state.
     pub fn state(&self) -> RoverState;
+
+    /// Wheel powers last written to the drive train (tests, telemetry).
+    pub fn applied_wheels(&self) -> WheelSpeeds;
+
+    /// Current head target (clamped to the software limits).
+    pub fn head_target(&self) -> HeadPose;
 
     /// Brakes, centers then releases the head, and emits the transition to
     /// `ShuttingDown` (the indicator observer turns buzzer and LEDs off).
@@ -1150,7 +1177,32 @@ Règles du cycle :
 - **Vitesse nulle = frein** : une roue à `Speed::ZERO` est freinée (les deux canaux à 4095,
   comme Freenove), jamais laissée en roue libre ; seule la coupure d'urgence met en roue libre.
 - **Écritures** : seules `tick` (et `shutdown`/`Drop`) écrivent sur les actionneurs ;
-  `handle_command` ne modifie que l'état et les consignes.
+  `handle_command` ne modifie que l'état et les consignes. **Exception unique** (ADR 0013, qui
+  amende l'ADR 0011) : `Resume` reçu en `Halted(Fault)` exécute le `brake()` de test exigé au
+  § 8 et est refusé immédiatement (`HaltCauseActive`) si ce frein échoue. C'est une écriture de
+  freinage, donc dans le sens sûr ; elle ne concerne pas `Halted(LoopStalled)`, dont l'ordre
+  « drapeau abaissé, puis écriture » (ADR 0011) reste garanti.
+- **Batterie et reprise** : quelle que soit la raison d'arrêt, `Resume` est refusé tant que la
+  tension filtrée est sous le seuil critique plus l'hystérésis ou qu'un épisode critique est en
+  cours (la machine d'états ne conserve que la première raison d'arrêt). Ce contrôle précède le
+  frein de test, qui n'est alors pas écrit. Ce contrôle est volontairement strict : sans délai de
+  grâce, il refuse la reprise dès qu'un épisode critique a commencé, et aussi entre le seuil
+  critique et ce seuil plus l'hystérésis. Mieux vaut un rover qui refuse de repartir qu'un rover
+  qui repart sur une batterie au bord de la coupure.
+- **Gouverneur et courbure** : quand une roue dépasse `max_speed`, les quatre roues sont
+  réduites du même facteur (comme `mix_arcade`) pour conserver le rapport entre les côtés, donc
+  la courbure demandée par le mode. La rampe d'accélération, elle, s'applique roue par roue : la
+  courbure peut donc s'écarter brièvement de la consigne pendant une accélération (au plus
+  `full_scale_ramp`), ce qui est accepté.
+- **Âge des mesures d'évitement** : une mesure de plus de deux balayages (au moins 1 s) est
+  considérée inconnue et le rover s'arrête jusqu'à la mesure suivante.
+- **Ordre d'un cycle** : batterie (lue toutes les `battery.period`) → échéances (lien, puis
+  commande en `Manual`) → selon l'état : `Active` = capteurs requis, mode, gouverneur,
+  `set_wheels`, tête ; `Idle`/`Halted` (hors `LoopStalled`) = frein en attente, tête opérateur
+  (en `Idle` seulement) ; `Halted(LoopStalled)` = aucune écriture → télémétrie limitée en
+  fréquence (`control.telemetry_period`).
+- **Pannes de la tête** : une écriture servo en échec est une erreur d'actionneur comme une
+  autre (`Halted(Fault)`).
 
 ### 7.2 Pilotage manuel à distance
 
@@ -1261,6 +1313,15 @@ Règles complémentaires :
   le `brake()` de test exigé par `Resume` depuis `Fault` serait refusé tant que le drapeau est
   levé, et le drapeau n'est abaissé que par un `Resume` depuis `LoopStalled`. Une panne réelle
   réapparaît au cycle suivant le `Resume` et ramène en `Halted(Fault)`.
+- En `Halted`, une **nouvelle raison d'arrêt ne remplace pas** la raison courante (la première
+  cause doit être levée par `Resume`), sauf `WatchdogTripped` qui prime (règle ci-dessus).
+- `PointHead` est refusée (`NotAllowedInState`) hors `Idle` et `Active` ; `SetBuzzer`/`SetLeds`
+  sont refusées en `ShuttingDown`.
+- La fonction pure reçoit des déclencheurs (`Trigger` : `Initialized`, `ModeRequested`,
+  `DriveRequested`, `StopRequested`, `LinkLost`, `CommandTimeout`, `Halt(raison)`,
+  `WatchdogTripped`, `Resume { cause_cleared }`, `Shutdown`) et rend une `Transition`
+  (`To(état)`, `Stay`, `Rejected(CommandRejected)`). La façade traduit chaque `Command` et chaque
+  règle de sûreté en déclencheur et évalue elle-même `cause_cleared`.
 - `Booting` n'existe que pendant `Rover::new` : un échec y est rendu comme `RoverError::Init`
   (le binaire appelle alors `cut_all()` et s'arrête) au lieu d'un état `Halted`.
 - La fonction de transition `RoverState::on(self, Trigger) -> Transition` est pure et testée de
@@ -1379,8 +1440,9 @@ pub struct Heartbeat(AtomicU64);
 impl Heartbeat {
     /// Records a beat at `now`.
     pub fn beat(&self, now: Timestamp);
-    /// Returns the time of the last beat.
-    pub fn last(&self) -> Timestamp;
+    /// Returns the time of the last beat, or `None` before the first one
+    /// (stored as nanoseconds + 1, `0` meaning "never beaten").
+    pub fn last(&self) -> Option<Timestamp>;
 }
 
 /// Pure stall detection, testable with constructed timestamps.
@@ -1394,8 +1456,14 @@ impl LoopWatchdog {
     pub const fn new(timeout: Duration) -> Self;
     /// Returns `true` if `now - last_beat` exceeds the timeout.
     pub fn is_stalled(&self, now: Timestamp, last_beat: Timestamp) -> bool;
+    /// `is_stalled` on a `Heartbeat`; never stalled before the first beat.
+    pub fn check(&self, now: Timestamp, heartbeat: &Heartbeat) -> bool;
 }
 ```
+
+Écart d'implémentation : `Heartbeat::last` rend `Option<Timestamp>` (et non `Timestamp`) pour
+rendre explicite la règle « pas de vérification avant le premier battement » ; `LoopWatchdog::check`
+l'applique.
 
 Limite : le descripteur dédié contourne les verrous **en espace utilisateur** (`Mutex` du bus
 partagé), pas le verrou de l'adaptateur I²C du noyau. Si le bus lui-même est figé (SDA tenue
@@ -1537,7 +1605,7 @@ link_timeout_ms = 2000
 require_heartbeat = false    # le client Freenove n'envoie pas de heartbeat
 loop_watchdog_timeout_ms = 250
 max_speed = 0.8
-max_accel_per_s = 2.0
+full_scale_ramp_ms = 500      # temps de 0 à pleine puissance (rampe d'accélération)
 
 [battery]
 period_ms = 1000
@@ -1549,6 +1617,18 @@ hysteresis_mv = 200
 command_port = 5000
 video_port = 8000
 ```
+
+Correspondance avec `RoverConfig` (`core::config`, `Default` = valeurs ci-dessus, `serde`
+derrière la feature du même nom) : sous-structures `control` (`period`, `telemetry_period`,
+500 ms), `safety` (`command_timeout`, `link_timeout`, `require_heartbeat`, `max_speed`,
+`full_scale_ramp`, `max_consecutive_sensor_errors` = 3), `battery` (`period`, `warning`,
+`critical`, `hysteresis`, `critical_grace` = 3 s), `head` (`HeadLimits`, limites logicielles
+−80°/+80° et −20°/+70°) et `modes` (`obstacle`, `line`, `light`). La rampe est exprimée par une
+durée, `full_scale_ramp` (temps de 0 à pleine puissance, 500 ms, clé TOML
+`full_scale_ramp_ms`), et non par une accélération nue, pour respecter la règle « aucune
+primitive nue ». `RoverConfig::validate`
+vérifie la cohérence (période non nulle, `critical < warning`, limites de tête contenant le
+centre, distances d'évitement ordonnées).
 
 Différence Pi 3 / Zero 2 W : aucune dans le code ; seules la résolution/fps caméra et
 éventuellement `period_ms` peuvent être ajustées par fichier (`config/zero2w.toml`).

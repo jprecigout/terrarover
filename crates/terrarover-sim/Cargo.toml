@@ -1,0 +1,11 @@
+[package]
+name = "terrarover-sim"
+description = "Simulated adapters, manual clock and 2D world to test the TerraRover core on a PC."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+terrarover-core.workspace = true
+thiserror.workspace = true

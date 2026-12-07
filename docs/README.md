@@ -29,6 +29,7 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [0010](adr/0010-vitesse-normalisee-sans-odometrie.md) | Vitesse en rapport normalisé, sans odométrie ; vitesse nulle = frein | proposé |
 | [0011](adr/0011-declenchement-watchdog.md) | Déclenchement du watchdog : `TripFlag` partagé et `Command::WatchdogTripped` | accepté |
 | [0012](adr/0012-indicateurs-possedes-par-observateur.md) | Buzzer et LED possédés par le seul `IndicatorObserver` | accepté |
+| [0013](adr/0013-frein-de-test-a-la-reprise.md) | Frein de test écrit par `handle_command` lors d'une reprise après panne (amende l'ADR 0011) | accepté |
 
 Format d'un ADR : statut, date, **Contexte**, **Décision**, **Alternatives considérées**,
 **Conséquences**. Un ADR accepté n'est pas modifié : on le remplace par un nouvel ADR qui le

@@ -1,0 +1,29 @@
+# TerraRover workspace (ADR 0002, ADR 0006).
+#
+# Only the hardware-independent crates are members for now; the hardware,
+# remote and binary crates will be added in later steps.
+[workspace]
+resolver = "3"
+members = ["crates/terrarover-core", "crates/terrarover-sim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[workspace.dependencies]
+terrarover-core = { path = "crates/terrarover-core" }
+terrarover-sim = { path = "crates/terrarover-sim" }
+thiserror = "2"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+
+# Release profile decided in ADR 0006. `panic = "unwind"` is mandatory: the
+# safe-stop chain relies on `Drop` running during a panic (ADR 0007).
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"

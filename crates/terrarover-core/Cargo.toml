@@ -1,0 +1,21 @@
+[package]
+name = "terrarover-core"
+description = "Hardware-agnostic domain of the TerraRover robot car: units, ports, state machine, driving modes, safety."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Derives `Serialize`/`Deserialize` on configuration and unit types.
+serde = ["dep:serde"]
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+# Integration tests only (tests/): unit tests use local fakes, see ADR 0002.
+terrarover-sim.workspace = true
