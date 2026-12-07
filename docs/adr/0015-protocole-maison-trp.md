@@ -80,7 +80,7 @@ Nouveaux éléments :
 | Crate `terrarover-trp` | Types de fil, encodage postcard, session Noise, machine d'états de session ; **sans E/S**, compilé pour `aarch64` (serveur) et `wasm32` (navigateur) |
 | `terrarover-remote::web` | Serveur HTTPS synchrone : TLS (`rustls`), analyse HTTP minimale (`httparse`), fichiers statiques, montée en WebSocket (`tungstenite`, mode bloquant), **poignée de main Noise et `Hello`** (délai 2 s), puis remise de la session établie au thread de session |
 | `terrarover-remote::trp` | Sessions de commande et de vidéo établies, délais de lien, homme mort, relais d'événements |
-| `terrarover-remote::arbiter` | `RemoteArbiter` : quel protocole a le droit de piloter, caméra partagée (§ 7, § 8) |
+| `terrarover-remote::arbiter` | `RemoteArbiter` : quel protocole a le droit de piloter (§ 7) ; caméra partagée dans `terrarover-remote::camera` (§ 8, note 12) |
 | Crate `terrarover-pilot-web` | Client navigateur : glue `wasm-bindgen`, page HTML/CSS/JS, clavier, manette, joystick tactile |
 
 ### 2. Pourquoi HTTPS **et** Noise
@@ -287,7 +287,8 @@ stateDiagram-v2
   session authentifiée reçoit `Goodbye(Busy)`, sauf avec `takeover`, qui remplace l'ancienne
   (même règle que la commande, § 7).
 - La caméra est partagée par les deux serveurs vidéo : son démarrage et son arrêt passent par
-  `RemoteArbiter`, qui **compte les utilisateurs** (arrêt au dernier). Sans cela, le serveur
+  `RemoteArbiter`, qui **compte les utilisateurs** (arrêt au dernier ; mis en œuvre par
+  `remote::camera::SharedCamera`, note 12). Sans cela, le serveur
   Freenove fermé par l'arbitre arrêterait la caméra que TRP vient de démarrer.
 - Affichage : `Blob` → `createImageBitmap` → `<canvas>`.
 
@@ -349,6 +350,16 @@ mesure pour un alias.
 | 9 | Typestate `Handshaking` → `Negotiating` → `Established` | Rover : `ServerHandshake` → `ServerAwaitingHello` → `Authenticated` → `ServerSession` ; navigateur : `ClientHandshake` → `ClientAwaitingWelcome` → `ClientSession` | L'étape `Authenticated` (clé prouvée, version commune) laisse l'appelant décider `Welcome` ou `Goodbye(Busy)` (§ 7) ; les types du rover sont `Send` (assertion de compilation), pour la remise de `remote-web` au thread de session |
 | 10 | Numérotation croissante | Numérotation **sans trou** (1, 2, 3…) exigée en réception ; la session garde le canal du `Hello` et refuse les messages de l'autre canal (`WrongChannel`) ; le client refuse une version qu'il n'a pas proposée | Noise garantit déjà ordre et complétude : tout écart vient d'un pair défaillant ou hostile |
 | 11 | (aucune : ajout hors ADR) | `Psk` sans `PartialEq`, effacée de la mémoire à sa destruction (`zeroize`) ; `snow` sans ses fonctionnalités par défaut (ni AES-GCM ni SHA-2) | Hygiène des secrets ; WebAssembly plus léger |
+
+### Étape 3 — `RemoteArbiter` et caméra partagée (2026-12-07)
+
+| # | Décision | Code | Raison |
+|---|---|---|---|
+| 12 | `RemoteArbiter` avec caméra à compteur (§ 8) | Deux modules : `remote::arbiter` (`RemoteArbiter`, pilote) et `remote::camera` (`SharedCamera`, `CameraUse` RAII) ; `VideoServer::bind` prend un `Arc<SharedCamera>` | Deux responsabilités distinctes ; la caméra n'a pas besoin du verrou de l'arbitre |
+| 13 | « `Stop` toujours envoyé à l'entrée en `TrpActif` » | L'arbitre ne possède pas le canal de commandes : `enter_trp` change l'état, l'adaptateur TRP (étape 5) met ensuite son `Stop` en file. Les commandes Freenove sont mises en file **sous le verrou** de l'arbitre (`with_freenove`), donc avant ce `Stop` ou pas du tout | Ordre garanti sans donner le canal à l'arbitre |
+| 14 | Fermeture des clients Freenove | Sans `LinkLost` : `Stop` et `LinkLost` Freenove passent aussi par l'arbitre et sont abandonnés pendant `TrpActive`/`Resuming` | Un `LinkLost` tardif freinerait le rover piloté au navigateur ; le `Stop` TRP suffit |
+| 15 | `remote.freenove.resume_delay` | `remote.resume_delay` (section `[remote]` inchangée, § 10) | Cohérent avec la configuration retenue au § 10 |
+| 16 | `enter_trp` / `leave_trp` | `enter_trp` rend un `TrpLease` (RAII) ; sa destruction remplace `leave_trp` (privé). Seule la session de **commande** prend un bail (pas la vidéo) ; elle met ensuite son `Stop` en file avec réessai | Une session qui panique ne peut pas laisser Freenove suspendu ; une session vidéo ne peut pas rouvrir Freenove pendant que la commande pilote. Chaque bail porte un numéro : seule la destruction du bail **courant** lance le délai, donc l'ancienne session d'un `takeover`, fermée après la nouvelle, ne rouvre pas Freenove |
 
 ## Alternatives considérées
 

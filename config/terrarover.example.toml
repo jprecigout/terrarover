@@ -177,6 +177,10 @@ keepalive_interval = "1s"
 keepalive_count = 3
 max_line_bytes = 1024
 max_frame_rate = 30
+# Après la fin d'une session TRP (navigateur), les ports Freenove restent
+# fermés ce délai, pour laisser le navigateur se reconnecter (ADR 0015 § 7) ;
+# "0s" les rouvre aussitôt.
+resume_delay = "30s"
 
 # ---------------------------------------------------------------------------
 # Threads (docs/architecture.md § 10) et journalisation

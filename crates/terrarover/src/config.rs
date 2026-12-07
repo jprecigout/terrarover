@@ -145,6 +145,11 @@ pub struct RemoteConfig {
     pub max_line_bytes: usize,
     /// Highest number of video frames sent per second.
     pub max_frame_rate: u32,
+    /// After a TRP session ends, the Freenove servers stay closed this long,
+    /// so that the browser can reconnect first (ADR 0015 § 7); zero reopens
+    /// them at once.
+    #[serde(with = "terrarover_core::config::duration_format")]
+    pub resume_delay: Duration,
 }
 
 impl Default for RemoteConfig {
@@ -167,6 +172,7 @@ impl Default for RemoteConfig {
             keepalive_count: keepalive.count,
             max_line_bytes: command.max_line_bytes,
             max_frame_rate: video.max_frame_rate,
+            resume_delay: Duration::from_secs(30),
         }
     }
 }

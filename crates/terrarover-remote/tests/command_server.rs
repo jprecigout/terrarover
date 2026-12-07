@@ -2,6 +2,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -10,8 +11,9 @@ use terrarover_core::event::{RoverEvent, Telemetry};
 use terrarover_core::ports::WheelSpeeds;
 use terrarover_core::state::RoverState;
 use terrarover_core::units::{Distance, Speed, Timestamp, Voltage};
-use terrarover_remote::ServerHandle;
 use terrarover_remote::freenove::{CommandServerConfig, FreenoveRemoteServer};
+use terrarover_remote::{RemoteArbiter, ServerHandle};
+use terrarover_sim::ManualClock;
 
 /// Generous bound for anything the server must do "soon".
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,9 +25,15 @@ struct Fixture {
 }
 
 fn start(config: CommandServerConfig) -> Fixture {
+    start_arbitrated(config, Arc::default())
+}
+
+fn start_arbitrated(config: CommandServerConfig, arbiter: Arc<RemoteArbiter>) -> Fixture {
     let (command_tx, commands) = sync_channel(16);
     let (events, event_rx) = sync_channel(16);
-    let server = FreenoveRemoteServer::bind("127.0.0.1:0", config).unwrap();
+    let server = FreenoveRemoteServer::bind("127.0.0.1:0", config)
+        .unwrap()
+        .with_arbiter(arbiter);
     let handle = server.spawn(command_tx, event_rx).unwrap();
     Fixture {
         handle,
@@ -212,4 +220,57 @@ fn bind_reports_an_address_in_use() {
     let address = fixture.handle.local_addr();
     let error = FreenoveRemoteServer::bind(address, fast_config()).unwrap_err();
     assert!(error.to_string().contains(&address.to_string()));
+}
+
+/// Reads until the server closes the connection; fails if it does not close
+/// it before the read timeout.
+fn wait_closed(stream: &mut TcpStream) {
+    let mut rest = Vec::new();
+    let started = Instant::now();
+    let result = stream.read_to_end(&mut rest);
+    // End of stream, or a reset: both mean "closed". A timeout does not.
+    let timed_out = matches!(
+        &result,
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+    );
+    assert!(
+        !timed_out && started.elapsed() < TIMEOUT,
+        "connection not closed"
+    );
+}
+
+#[test]
+fn trp_session_suspends_freenove_until_the_resume_delay() {
+    let clock = Arc::new(ManualClock::new());
+    let arbiter = Arc::new(RemoteArbiter::new(
+        Arc::clone(&clock) as Arc<dyn terrarover_core::ports::Clock>,
+        Duration::from_secs(30),
+    ));
+    let fixture = start_arbitrated(fast_config(), Arc::clone(&arbiter));
+    let mut client = connect(&fixture);
+    client.write_all(b"CMD_BUZZER#1\n").unwrap();
+    assert_eq!(next_command(&fixture), Command::SetBuzzer(true));
+
+    // A TRP session opens: the Freenove client is closed without `LinkLost`
+    // (the TRP adapter queues its own `Stop`).
+    let lease = arbiter.enter_trp();
+    wait_closed(&mut client);
+    // New clients are refused while the session lasts…
+    let mut refused = connect(&fixture);
+    wait_closed(&mut refused);
+    // …and during the resume delay after it.
+    drop(lease);
+    clock.advance(Duration::from_secs(29));
+    let mut refused = connect(&fixture);
+    wait_closed(&mut refused);
+    assert!(
+        fixture.commands.try_recv().is_err(),
+        "no command, no LinkLost"
+    );
+
+    // Delay elapsed: Freenove clients are served again.
+    clock.advance(Duration::from_secs(1));
+    let mut client = connect(&fixture);
+    client.write_all(b"CMD_BUZZER#0\n").unwrap();
+    assert_eq!(next_command(&fixture), Command::SetBuzzer(false));
 }
