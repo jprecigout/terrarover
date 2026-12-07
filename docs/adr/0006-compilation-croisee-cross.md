@@ -1,6 +1,6 @@
 # ADR 0006 — Compilation croisée `aarch64-unknown-linux-gnu` avec `cross`
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

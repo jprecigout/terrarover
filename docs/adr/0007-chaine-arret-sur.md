@@ -1,6 +1,6 @@
 # ADR 0007 — Chaîne d'arrêt sûr en défense en profondeur
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 - **Amendé par** : ADR 0014 (détection de la perte de lien du protocole Freenove, couche 2)

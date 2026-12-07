@@ -1,6 +1,6 @@
 # ADR 0008 — Injection des ports (`Box<dyn>` dans le cœur, génériques dans les pilotes) et erreur commune `PortError`
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

@@ -1,6 +1,6 @@
 # ADR 0010 — Vitesse exprimée en rapport de puissance normalisé, sans odométrie
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

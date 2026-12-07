@@ -1,6 +1,6 @@
 # ADR 0004 — Accès matériel : `linux-embedded-hal` + `gpiocdev`, pilotes de puces génériques `embedded-hal`
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

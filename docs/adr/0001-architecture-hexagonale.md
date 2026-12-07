@@ -1,6 +1,6 @@
 # ADR 0001 — Architecture hexagonale (ports & adaptateurs)
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

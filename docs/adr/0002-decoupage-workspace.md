@@ -1,6 +1,6 @@
 # ADR 0002 — Découpage du workspace Cargo
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

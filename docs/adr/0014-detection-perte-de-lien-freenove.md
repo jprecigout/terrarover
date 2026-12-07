@@ -1,6 +1,6 @@
 # ADR 0014 — Détection de la perte de lien du protocole Freenove
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect, sur constat de la revue rust-senior-developer
 - **Amende** : ADR 0007 (couche 2) et ADR 0009 (`command_server`, Conséquences)

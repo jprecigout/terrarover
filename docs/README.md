@@ -18,20 +18,20 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 
 | N° | Titre | Statut |
 |---|---|---|
-| [0001](adr/0001-architecture-hexagonale.md) | Architecture hexagonale (ports & adaptateurs) | proposé |
-| [0002](adr/0002-decoupage-workspace.md) | Découpage du workspace Cargo | proposé |
-| [0003](adr/0003-concurrence-threads-synchrones.md) | Threads synchrones, pas de runtime async | proposé |
-| [0004](adr/0004-acces-materiel-linux.md) | Accès matériel : `linux-embedded-hal` + `gpiocdev`, pilotes génériques `embedded-hal` | proposé |
-| [0005](adr/0005-camera-processus-rpicam-vid.md) | Caméra : processus enfant `rpicam-vid` | proposé |
-| [0006](adr/0006-compilation-croisee-cross.md) | Compilation croisée `aarch64` avec `cross` | proposé |
-| [0007](adr/0007-chaine-arret-sur.md) | Chaîne d'arrêt sûr en défense en profondeur | proposé |
-| [0008](adr/0008-injection-ports-et-erreurs.md) | Injection des ports et erreur commune `PortError` | proposé |
-| [0009](adr/0009-protocole-telecommande-freenove.md) | Télécommande : protocole TCP Freenove d'abord | proposé |
-| [0010](adr/0010-vitesse-normalisee-sans-odometrie.md) | Vitesse en rapport normalisé, sans odométrie ; vitesse nulle = frein | proposé |
+| [0001](adr/0001-architecture-hexagonale.md) | Architecture hexagonale (ports & adaptateurs) | accepté |
+| [0002](adr/0002-decoupage-workspace.md) | Découpage du workspace Cargo | accepté |
+| [0003](adr/0003-concurrence-threads-synchrones.md) | Threads synchrones, pas de runtime async | accepté |
+| [0004](adr/0004-acces-materiel-linux.md) | Accès matériel : `linux-embedded-hal` + `gpiocdev`, pilotes génériques `embedded-hal` | accepté |
+| [0005](adr/0005-camera-processus-rpicam-vid.md) | Caméra : processus enfant `rpicam-vid` | accepté |
+| [0006](adr/0006-compilation-croisee-cross.md) | Compilation croisée `aarch64` avec `cross` | accepté |
+| [0007](adr/0007-chaine-arret-sur.md) | Chaîne d'arrêt sûr en défense en profondeur | accepté |
+| [0008](adr/0008-injection-ports-et-erreurs.md) | Injection des ports et erreur commune `PortError` | accepté |
+| [0009](adr/0009-protocole-telecommande-freenove.md) | Télécommande : protocole TCP Freenove d'abord | accepté |
+| [0010](adr/0010-vitesse-normalisee-sans-odometrie.md) | Vitesse en rapport normalisé, sans odométrie ; vitesse nulle = frein | accepté |
 | [0011](adr/0011-declenchement-watchdog.md) | Déclenchement du watchdog : `TripFlag` partagé et `Command::WatchdogTripped` | accepté |
 | [0012](adr/0012-indicateurs-possedes-par-observateur.md) | Buzzer et LED possédés par le seul `IndicatorObserver` | accepté |
 | [0013](adr/0013-frein-de-test-a-la-reprise.md) | Frein de test écrit par `handle_command` lors d'une reprise après panne (amende l'ADR 0011) | accepté |
-| [0014](adr/0014-detection-perte-de-lien-freenove.md) | Détection de la perte de lien du protocole Freenove : keepalive TCP, `idle_timeout`, réessais (amende les ADR 0007 et 0009) | proposé |
+| [0014](adr/0014-detection-perte-de-lien-freenove.md) | Détection de la perte de lien du protocole Freenove : keepalive TCP, `idle_timeout`, réessais (amende les ADR 0007 et 0009) | accepté |
 
 Format d'un ADR : statut, date, **Contexte**, **Décision**, **Alternatives considérées**,
 **Conséquences**. Un ADR accepté n'est pas modifié : on le remplace par un nouvel ADR qui le

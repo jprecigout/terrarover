@@ -1,6 +1,6 @@
 # ADR 0003 — Modèle de concurrence : threads synchrones, pas de runtime async
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 

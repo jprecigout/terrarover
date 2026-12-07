@@ -1,6 +1,6 @@
 # ADR 0005 — Caméra : processus enfant `rpicam-vid` plutôt que liaison libcamera
 
-- **Statut** : proposé
+- **Statut** : accepté (décision de l'utilisateur, 2026-12-07)
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 
