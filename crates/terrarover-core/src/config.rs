@@ -20,7 +20,7 @@ use crate::units::{Angle, Distance, Speed, Voltage};
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct RoverConfig {
     /// Control loop settings.
@@ -77,12 +77,14 @@ impl RoverConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct ControlConfig {
     /// Nominal period of [`Rover::tick`](crate::rover::Rover::tick) (50 ms = 20 Hz).
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub period: Duration,
     /// Minimum interval between two telemetry events.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub telemetry_period: Duration,
 }
 
@@ -100,18 +102,21 @@ impl Default for ControlConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct SafetyConfig {
     /// In manual mode, maximum time without a fresh drive command before stopping.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub command_timeout: Duration,
     /// Maximum time without any operator message (when `require_heartbeat`).
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub link_timeout: Duration,
     /// Whether the link timeout applies (the Freenove client sends no heartbeat).
     pub require_heartbeat: bool,
     /// Largest wheel power allowed.
     pub max_speed: Speed,
     /// Time to ramp a wheel from zero to full power (0.5 s ⇔ 2.0 full scale per second).
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub full_scale_ramp: Duration,
     /// Consecutive failed sensor reads tolerated before `Halted(Fault)`.
     pub max_consecutive_sensor_errors: u32,
@@ -136,10 +141,11 @@ impl Default for SafetyConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct BatteryConfig {
     /// Interval between two battery readings.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub period: Duration,
     /// Filtered voltage under which a low-battery alert is emitted.
     pub warning: Voltage,
@@ -148,6 +154,7 @@ pub struct BatteryConfig {
     /// Margin above a threshold required to clear it.
     pub hysteresis: Voltage,
     /// Time the filtered voltage must stay under `critical` before halting.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub critical_grace: Duration,
 }
 
@@ -168,7 +175,7 @@ impl Default for BatteryConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct ModesConfig {
     /// Obstacle avoidance.
@@ -184,12 +191,13 @@ pub struct ModesConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct ObstacleAvoidanceConfig {
     /// Pan angle of the side scan positions (left = `+scan_angle`, right = `-scan_angle`).
     pub scan_angle: Angle,
     /// Time left to the servo (and the echo) to settle at each scan position.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub settle_time: Duration,
     /// Forward power when the way is clear (Freenove 600 / 4095).
     pub cruise_speed: Speed,
@@ -225,7 +233,7 @@ impl Default for ObstacleAvoidanceConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct LineFollowingConfig {
     /// Power when only the center sensor sees the line (Freenove 800 / 4095).
@@ -243,6 +251,7 @@ pub struct LineFollowingConfig {
     /// the inner side, so the inner/outer ratio (curvature) is preserved.
     pub sharp_outer: Speed,
     /// How long the last command is kept once the line is lost, before stopping.
+    #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub line_lost_timeout: Duration,
 }
 
@@ -265,7 +274,7 @@ impl Default for LineFollowingConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct LightFollowingConfig {
     /// Power of in-place turns towards the brighter side.
@@ -283,9 +292,163 @@ impl Default for LightFollowingConfig {
     }
 }
 
+/// A duration written in a configuration file could not be understood.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "invalid duration {0:?}: expected an integer followed by a unit \
+     (ns, us, ms or s), e.g. \"500ms\""
+)]
+pub struct InvalidDuration(String);
+
+/// Parses a human-readable duration: an unsigned integer immediately
+/// followed (optionally after spaces) by a unit among `ns`, `us` (or `µs`),
+/// `ms` and `s`, e.g. `"500ms"`, `"2s"`, `"10us"`. Underscores may group
+/// digits (`"1_500ms"`).
+///
+/// Integers only, with an explicit unit, because a configuration typo
+/// must not silently scale a safety timeout by a factor of 1000: `"0.5"`
+/// or `"500"` are rejected rather than guessed.
+///
+/// # Errors
+/// [`InvalidDuration`] if the text does not follow this grammar or the
+/// number does not fit in a `u64`.
+///
+/// # Example
+/// ```
+/// use std::time::Duration;
+/// use terrarover_core::config::parse_duration;
+///
+/// assert_eq!(parse_duration("250ms")?, Duration::from_millis(250));
+/// assert!(parse_duration("250").is_err());
+/// # Ok::<(), terrarover_core::config::InvalidDuration>(())
+/// ```
+pub fn parse_duration(text: &str) -> Result<Duration, InvalidDuration> {
+    // Keep error messages short whatever the input.
+    let invalid = || InvalidDuration(text.chars().take(32).collect());
+    let trimmed = text.trim();
+    let split = trimmed
+        .find(|c: char| !(c.is_ascii_digit() || c == '_'))
+        .ok_or_else(invalid)?;
+    let (number, unit) = trimmed.split_at(split);
+    let digits: String = number.chars().filter(|&c| c != '_').collect();
+    if digits.is_empty() {
+        return Err(invalid());
+    }
+    let value: u64 = digits.parse().map_err(|_| invalid())?;
+    // `Duration::from_*` take a `u64` and cannot overflow.
+    match unit.trim_start() {
+        "ns" => Ok(Duration::from_nanos(value)),
+        "us" | "µs" => Ok(Duration::from_micros(value)),
+        "ms" => Ok(Duration::from_millis(value)),
+        "s" => Ok(Duration::from_secs(value)),
+        _ => Err(invalid()),
+    }
+}
+
+/// Formats a duration in the grammar of [`parse_duration`], with the
+/// largest unit that represents it exactly (`"2s"`, `"500ms"`, `"10us"`).
+#[must_use]
+pub fn format_duration(duration: Duration) -> String {
+    let nanos = duration.as_nanos();
+    if nanos % 1_000_000_000 == 0 {
+        format!("{}s", duration.as_secs())
+    } else if nanos % 1_000_000 == 0 {
+        format!("{}ms", nanos / 1_000_000)
+    } else if nanos % 1_000 == 0 {
+        format!("{}us", nanos / 1_000)
+    } else {
+        format!("{nanos}ns")
+    }
+}
+
+/// `serde` representation of [`Duration`] fields as human-readable strings
+/// (`period = "50ms"`), for `#[serde(with = "…")]`.
+///
+/// The default `serde` form, `{ secs = 0, nanos = 50_000_000 }`, is easy to
+/// get wrong by a factor of ten or a thousand when editing a safety timeout
+/// by hand; see [`parse_duration`] for the accepted grammar.
+#[cfg(feature = "serde")]
+pub mod duration_format {
+    use std::time::Duration;
+
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    /// Serializes `duration` with [`format_duration`](super::format_duration).
+    ///
+    /// # Errors
+    /// Those of the serializer.
+    pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::format_duration(*duration))
+    }
+
+    /// Deserializes a string with [`parse_duration`](super::parse_duration).
+    ///
+    /// # Errors
+    /// The value is not a string or not a valid duration.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        super::parse_duration(&text).map_err(D::Error::custom)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_are_parsed_with_their_unit() {
+        let cases = [
+            ("50ms", Duration::from_millis(50)),
+            ("2s", Duration::from_secs(2)),
+            ("10us", Duration::from_micros(10)),
+            ("10µs", Duration::from_micros(10)),
+            ("7ns", Duration::from_nanos(7)),
+            (" 1_500 ms ", Duration::from_millis(1_500)),
+            ("0s", Duration::ZERO),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(parse_duration(text), Ok(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_malformed_durations_are_rejected() {
+        for text in [
+            "",
+            "500",
+            "0.5s",
+            "-1s",
+            "1h",
+            "ms",
+            "_ms",
+            "1 2ms",
+            "5 S",
+            "99999999999999999999s",
+        ] {
+            assert!(parse_duration(text).is_err(), "{text:?}");
+        }
+        let long = "x".repeat(100);
+        assert_eq!(
+            parse_duration(&long).unwrap_err(),
+            InvalidDuration("x".repeat(32))
+        );
+    }
+
+    #[test]
+    fn durations_are_formatted_with_the_largest_exact_unit() {
+        for duration in [
+            Duration::from_secs(75),
+            Duration::from_millis(250),
+            Duration::from_micros(10),
+            Duration::from_nanos(1_000_001),
+            Duration::ZERO,
+        ] {
+            assert_eq!(parse_duration(&format_duration(duration)), Ok(duration));
+        }
+        assert_eq!(format_duration(Duration::from_millis(500)), "500ms");
+        assert_eq!(format_duration(Duration::from_secs(2)), "2s");
+        assert_eq!(format_duration(Duration::ZERO), "0s");
+    }
 
     #[test]
     fn default_configuration_is_valid() {

@@ -27,7 +27,7 @@ const DEVICE: &str = "rpicam-vid";
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct CameraConfig {
     /// Build the camera adapter at all.
@@ -45,10 +45,22 @@ pub struct CameraConfig {
     /// Mirror vertically (sensor orientation to be confirmed).
     pub vertical_flip: bool,
     /// Time left to `rpicam-vid` to exit after SIGTERM before SIGKILL.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub stop_grace: Duration,
     /// First delay before restarting a process that exited unexpectedly.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub restart_backoff_initial: Duration,
     /// Upper bound of the doubling restart delay.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub restart_backoff_max: Duration,
     /// Larger "images" are discarded (corrupted stream guard), in bytes.
     pub max_frame_bytes: usize,

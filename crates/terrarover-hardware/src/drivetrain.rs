@@ -90,6 +90,7 @@ impl TryFrom<i16> for Duty {
 /// The two PCA9685 channels driving one H-bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct MotorChannels {
     /// Channel driven to make the wheel turn forward.
     pub forward: PwmChannel,
@@ -115,7 +116,7 @@ impl MotorChannels {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct MotorChannelMap {
     /// Front-left wheel (Freenove `left_upper_wheel`).

@@ -342,6 +342,7 @@ impl Timestamp {
 /// Value type grouping the three channels (listed with the newtypes of this module).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct Rgb {
     /// Red intensity.
     pub r: u8,

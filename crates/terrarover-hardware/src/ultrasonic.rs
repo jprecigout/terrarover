@@ -65,16 +65,28 @@ pub trait EchoPins: Send {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct HcSr04Config {
     /// Largest reported distance; longer echoes give `Ok(None)`.
     pub max_range: Distance,
     /// Minimum time between two triggers (residual echoes).
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub min_interval: Duration,
     /// Trigger pulse length (≥ 10 µs).
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub trigger_pulse: Duration,
     /// Longest wait for the echo to start after the trigger.
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "terrarover_core::config::duration_format")
+    )]
     pub echo_start_timeout: Duration,
     /// Speed of sound, in millimetres per second (343 000 at 20 °C).
     pub speed_of_sound_mm_per_s: u32,

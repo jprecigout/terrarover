@@ -63,6 +63,7 @@ pub enum ConnectVersion {
 /// Board identification and device files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct BoardConfig {
     /// PCB version (mandatory): ADC reference and battery divider.
     pub pcb_version: PcbVersion,
@@ -111,7 +112,7 @@ impl BoardConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct PwmConfig {
     /// I²C address (`0x40`).
@@ -134,7 +135,7 @@ impl Default for PwmConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct ServosConfig {
     /// Horizontal servo.
@@ -157,7 +158,7 @@ impl Default for ServosConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct AnalogConfig {
     /// I²C address (`0x48`).
@@ -189,7 +190,7 @@ impl Default for AnalogConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct UltrasonicConfig {
     /// Trigger output (GPIO27).
@@ -215,7 +216,7 @@ impl Default for UltrasonicConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct LineConfig {
     /// Left, center and right inputs (GPIO14, 15, 23).
@@ -241,7 +242,7 @@ impl Default for LineConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct BuzzerConfig {
     /// Build the buzzer adapter.
@@ -267,7 +268,7 @@ impl Default for BuzzerConfig {
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct LedConfig {
     /// Build the LED adapter (needs the connection board v2).
@@ -295,6 +296,7 @@ impl Default for LedConfig {
 /// Complete hardware description consumed by the `HardwareBuilder`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct HardwareConfig {
     /// Board identification and device files.
     pub board: BoardConfig,

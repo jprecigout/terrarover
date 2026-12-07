@@ -13,7 +13,7 @@ use crate::units::Angle;
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
-    serde(default)
+    serde(default, deny_unknown_fields)
 )]
 pub struct HeadLimits {
     /// Lowest pan angle (rightmost).

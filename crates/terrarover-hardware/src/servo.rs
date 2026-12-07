@@ -39,6 +39,7 @@ const FREENOVE_MICROS_PER_DEGREE: f32 = 100.0 / 9.0;
 /// section is therefore either omitted (Freenove values) or complete.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ServoCalibration {
     /// PCA9685 output.
     pub channel: PwmChannel,
