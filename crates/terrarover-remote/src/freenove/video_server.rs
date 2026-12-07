@@ -11,7 +11,7 @@
 //! camera is a [`SharedCamera`], so it keeps running if the TRP video session
 //! still uses it. While a TRP session is open, the client is closed and new
 //! ones are refused ([`RemoteArbiter`], ADR 0015 § 7).
-//! Frames are polled with [`Camera::latest_frame`] (never blocking), sent at
+//! Frames are polled with [`Camera::latest_frame`](terrarover_core::ports::Camera::latest_frame) (never blocking), sent at
 //! most at `max_frame_rate`, and a frame is never sent twice (its
 //! [`Frame::sequence`](terrarover_core::ports::Frame::sequence) is compared
 //! with the last one sent).

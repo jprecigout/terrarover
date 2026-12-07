@@ -361,6 +361,17 @@ mesure pour un alias.
 | 15 | `remote.freenove.resume_delay` | `remote.resume_delay` (section `[remote]` inchangée, § 10) | Cohérent avec la configuration retenue au § 10 |
 | 16 | `enter_trp` / `leave_trp` | `enter_trp` rend un `TrpLease` (RAII) ; sa destruction remplace `leave_trp` (privé). Seule la session de **commande** prend un bail (pas la vidéo) ; elle met ensuite son `Stop` en file avec réessai | Une session qui panique ne peut pas laisser Freenove suspendu ; une session vidéo ne peut pas rouvrir Freenove pendant que la commande pilote. Chaque bail porte un numéro : seule la destruction du bail **courant** lance le délai, donc l'ancienne session d'un `takeover`, fermée après la nouvelle, ne rouvre pas Freenove |
 
+### Étape 4 — serveur HTTPS/WebSocket `remote::web` (2026-12-07)
+
+| # | Décision | Code | Raison |
+|---|---|---|---|
+| 17 | `rustls`, fournisseur `ring` | `rustls::crypto::ring::default_provider`, **déprécié** par rustls 0.23.48 (pas d'échange de clés post-quantique) ; dépréciation acceptée explicitement (`#[expect(deprecated)]`) | `aws-lc-rs`, qui l'offre, exige CMake pour la compilation croisée (ADR 0006) ; la couche Noise n'est pas post-quantique non plus. À revoir si la chaîne `cross` accepte `aws-lc-rs` |
+| 18 | Remise de la session à son thread | `SessionQueue` / `SessionInbox` par canal (capacité 1) ; la garde RAII `Occupied`, **compteur** de sessions vivantes, est créée à la remise et portée par `NewSession` ; `Busy` si une session vit sans `takeover` ou si une session attend déjà ; `Goodbye(Shutdown)` s'il n'y a plus de thread de session | Le `Welcome` reste au thread de session (`Authenticated::welcome`) ; ni l'attente dans la file ni un `takeover` (ancienne et nouvelle sessions vivantes) ne laissent passer une session sans `takeover` ; aucune file ne grossit |
+| 19 | — (ajout hors ADR) | `Origin` exigé et égal à `https://<Host>` pour la montée en WebSocket (403 sinon) ; chemin et canal du `Hello` doivent concorder (`Goodbye(ProtocolError)`) | Un autre site ouvert dans le navigateur ne peut pas ouvrir de session (détournement de WebSocket inter-sites) ; la PSK reste exigée |
+| 20 | Attente par adresse après un échec | Comptée sur **tout échec après la montée en WebSocket** (mauvaise clé, message altéré, silence, message non binaire), pas sur un échec TLS ou HTTP ; adresse IPv6 comptée par préfixe /64 ; une adresse en attente est fermée avant TLS ; 256 entrées au plus | Un vrai navigateur n'échoue jamais à ce stade ; un navigateur qui sonde le certificat ne se bloque pas lui-même ; une rotation d'adresses IPv6 ne contourne pas l'attente ; mémoire bornée |
+| 21 | Configuration `[trp.web]` | Non encore lue : `WebServer` est une bibliothèque testée seule ; le branchement dans le runtime (clé, certificat, `[trp]`) se fait à l'étape 6 | Sans thread de session (étape 5), une session remise ne serait servie par personne |
+| 22 | Délai de poignée de main de 2 s (§ 3) | Délai **global** par connexion via `DeadlineStream` (`remote::net`) : chaque lecture et écriture réarme le délai du socket avec le temps restant. Le socket remis au thread de session garde cette échéance ; le thread de session la retire (`set_deadline(None)`) et pose ses propres délais | Un délai par appel système ne suffit pas : `rustls` lit jusqu'à recevoir un enregistrement complet, un client qui envoie un octet à chaque fois tiendrait le thread des heures (slowloris) |
+
 ## Alternatives considérées
 
 | Alternative | Pourquoi écartée |

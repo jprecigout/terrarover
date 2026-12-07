@@ -1,6 +1,6 @@
 [package]
 name = "terrarover-remote"
-description = "Network adapters of TerraRover: Freenove TCP protocol (commands on port 5000, video on port 8000)."
+description = "Network adapters of TerraRover: Freenove TCP protocol (commands on port 5000, video on port 8000), HTTPS/WebSocket server of the TRP browser client."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,8 +8,14 @@ publish.workspace = true
 
 [dependencies]
 terrarover-core.workspace = true
+terrarover-trp.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+# HTTPS server of the browser client (`web`, ADR 0015 § 2, § 9).
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tungstenite.workspace = true
+httparse.workspace = true
 
 # TCP keepalive delays of the client sockets (`freenove::keepalive`): the
 # standard library cannot set them; rustix does it without `unsafe`.
@@ -19,3 +25,5 @@ rustix = { workspace = true, features = ["net"] }
 [dev-dependencies]
 # Integration tests only (tests/): simulated camera.
 terrarover-sim.workspace = true
+# Self-signed certificate for the HTTPS tests.
+rcgen.workspace = true

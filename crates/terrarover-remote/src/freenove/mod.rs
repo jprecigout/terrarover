@@ -78,7 +78,8 @@ pub enum RemoteError {
 ///
 /// The stop request is a shared flag that the server polls at least once per
 /// poll interval: no blocking call of the server waits longer than that
-/// interval, except a frame or line write, bounded by the write timeout.
+/// interval, except a frame or line write, bounded by the write timeout, and,
+/// for the web server, one connection, bounded by its `handshake_timeout`.
 #[derive(Debug)]
 pub struct ServerHandle {
     name: &'static str,
@@ -89,7 +90,7 @@ pub struct ServerHandle {
 
 impl ServerHandle {
     /// Spawns `body` on a named thread with the server stack size.
-    fn spawn(
+    pub(crate) fn spawn(
         name: &'static str,
         local_addr: SocketAddr,
         body: impl FnOnce(&AtomicBool) + Send + 'static,
@@ -156,7 +157,7 @@ impl Drop for ServerHandle {
 
 /// Binds a listener and switches it to non-blocking mode, so that the
 /// accept loop can poll the stop flag.
-fn bind_listener(address: &str) -> Result<TcpListener, RemoteError> {
+pub(crate) fn bind_listener(address: &str) -> Result<TcpListener, RemoteError> {
     let listener = TcpListener::bind(address).map_err(|source| RemoteError::Bind {
         address: address.to_owned(),
         source,
@@ -178,14 +179,14 @@ fn reject_extra_clients(listener: &TcpListener, server: &'static str) {
 
 /// Puts an accepted stream back in blocking mode: whether it inherits the
 /// non-blocking flag of the listener is platform-dependent.
-fn prepare_stream(stream: &TcpStream) -> std::io::Result<()> {
+pub(crate) fn prepare_stream(stream: &TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)
 }
 
 /// Returns `true` for the error kinds a socket read with a timeout reports
 /// when the timeout expires.
-fn is_timeout(error: &std::io::Error) -> bool {
+pub(crate) fn is_timeout(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
