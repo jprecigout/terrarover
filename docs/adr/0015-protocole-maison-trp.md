@@ -148,7 +148,11 @@ clair = postcard(Frame { seq: u32, body: Body })
   frontière, valeurs hors plage **refusées**, jamais saturées.
 - Versionnement : `Hello { versions }` → `Welcome { version }` ; sans version commune,
   `Goodbye(UnsupportedVersion)`. Les `enum` de fil ne reçoivent que des variantes ajoutées en
-  fin ; toute rupture passe par une nouvelle version.
+  fin, ce qui garde l'encodage des anciennes ; mais postcard n'étant pas autodescriptif, un pair
+  ancien **ne sait pas décoder** une variante nouvelle et ferme la session : envoyer une
+  variante nouvelle est donc une rupture pour lui, permise seulement quand la version négociée
+  la connaît (l'émetteur se règle sur la version de la session). Toute autre rupture passe par
+  une nouvelle version.
 
 Messages de la session de commande :
 
@@ -327,6 +331,24 @@ max_request_bytes = 8192
 
 Le TOML est lu avec `deny_unknown_fields` : garder `[remote]` à plat évite un désérialiseur sur
 mesure pour un alias.
+
+## Notes de mise en œuvre
+
+### Étape 2 — crate `terrarover-trp` (2026-12-07)
+
+| # | Décision | Code | Raison |
+|---|---|---|---|
+| 1 | `Frame { seq, body }` | `Frame<M> { seq, message }`, générique sur le sens (`ClientMessage`, `ServerMessage`) | Un seul type de trame, deux jeux de messages |
+| 2 | `Hello { versions }` (+ `takeover`, § 7) | `Hello { versions, channel, takeover }`, `channel` = `Control` ou `Video` | La session vidéo a aussi besoin d'un `Hello` pour être authentifiée (§ 2) ; le rover sait ainsi à quel thread la remettre |
+| 3 | `Outcome { seq, Accepted \| Rejected }` | `Outcome { seq, verdict }`, `Verdict::{Accepted, Rejected(Rejection)}` ; `Ack { seq, outcome: AckOutcome }` | Noms explicites. Variante `Other` (raisons, causes d'arrêt, états, déclencheurs) : émise par l'adaptateur pour une valeur du cœur sans équivalent dans la version négociée ; un pair ne reçoit jamais une variante qu'il ne connaît pas (§ 4) |
+| 4 | `Subscribe(topics)` | `Subscribe { telemetry: bool }` | Seule la télémétrie est périodique ; états, déclencheurs de sûreté et résultats sont toujours envoyés |
+| 5 | Télémétrie | État, batterie (mV), distance (`Unknown`, `NoEcho`, mm), capteurs de ligne, puissance gauche/droite ; **pas** les photorésistances | Ajoutées par une version ultérieure si le client en a besoin |
+| 6 | Mauvaise clé détectée au `Hello` | Détectée **dès le premier message** : il porte une charge utile (vide) chiffrée avec la PSK | Comportement de `NNpsk0` ; un rejeu du premier message reste possible, l'authentification reste donc liée au `Hello` |
+| 7 | `getrandom` avec backend JavaScript | Activé par le crate WebAssembly final (`terrarover-pilot-web`, étape 7), pas par `terrarover-trp` | Recommandation de `getrandom` pour les bibliothèques (ne pas casser les cibles WASM hors navigateur) |
+| 8 | Compilation `wasm32` vérifiée en CI | Le dépôt n'a pas de CI ; graphe de dépendances vérifié (`cargo tree --target wasm32-unknown-unknown`), compilation à vérifier à l'étape 7 | La cible `wasm32-unknown-unknown` n'était pas installable dans l'environnement de développement |
+| 9 | Typestate `Handshaking` → `Negotiating` → `Established` | Rover : `ServerHandshake` → `ServerAwaitingHello` → `Authenticated` → `ServerSession` ; navigateur : `ClientHandshake` → `ClientAwaitingWelcome` → `ClientSession` | L'étape `Authenticated` (clé prouvée, version commune) laisse l'appelant décider `Welcome` ou `Goodbye(Busy)` (§ 7) ; les types du rover sont `Send` (assertion de compilation), pour la remise de `remote-web` au thread de session |
+| 10 | Numérotation croissante | Numérotation **sans trou** (1, 2, 3…) exigée en réception ; la session garde le canal du `Hello` et refuse les messages de l'autre canal (`WrongChannel`) ; le client refuse une version qu'il n'a pas proposée | Noise garantit déjà ordre et complétude : tout écart vient d'un pair défaillant ou hostile |
+| 11 | (aucune : ajout hors ADR) | `Psk` sans `PartialEq`, effacée de la mémoire à sa destruction (`zeroize`) ; `snow` sans ses fonctionnalités par défaut (ni AES-GCM ni SHA-2) | Hygiène des secrets ; WebAssembly plus léger |
 
 ## Alternatives considérées
 

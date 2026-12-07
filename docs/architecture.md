@@ -74,6 +74,7 @@ flowchart BT
     HW["terrarover-hardware<br/>lib · adaptateurs Linux"]
     SIM["terrarover-sim<br/>lib · adaptateurs simulés"]
     REM["terrarover-remote<br/>lib · protocole réseau"]
+    TRP["terrarover-trp<br/>lib · protocole TRP sans E/S<br/>(aussi compilé en WebAssembly)"]
     BIN["terrarover<br/>bin · racine de composition"]
 
     HW --> CORE
@@ -83,6 +84,7 @@ flowchart BT
     BIN --> HW
     BIN --> REM
     BIN -.->|"feature sim"| SIM
+    REM -.->|"étape 5 de l'ADR 0015"| TRP
     CORE -.->|"dev-dependency, tests/ uniquement"| SIM
 ```
 
@@ -92,6 +94,7 @@ flowchart BT
 | `terrarover-hardware` | lib | Adaptateurs Linux des ports : pilotes de puces génériques sur `embedded-hal` (PCA9685, ADS7830), GPIO (HC-SR04, IR, buzzer), SPI (WS2812), caméra (`rpicam-vid`), arrêt d'urgence, `HardwareBuilder`. | `embedded-hal` 1.0, `linux-embedded-hal` 0.5 (I²C, SPI), `gpiocdev` 0.8, `rustix` 1.1 (signaux au processus caméra, sans `unsafe`), `thiserror`, `tracing` ; `serde` derrière la feature du même nom ; dev : `embedded-hal-mock` 0.11. Pas d'`embedded-hal-bus` : voir § 3.1 |
 | `terrarover-sim` | lib | Équivalents simulés de chaque port, horloge manuelle, monde 2D (`SimWorld`) avec obstacles et ligne, injection de pannes. | `thiserror` |
 | `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent`. | `thiserror`, `tracing` ; dev : `terrarover-sim` |
+| `terrarover-trp` | lib | Protocole TRP (ADR 0015) sans E/S, partagé par le rover et le client navigateur : types de fil validés, encodage `postcard`, clé pré-partagée, session Noise `NNpsk0` en typestate, découpage vidéo. Ne dépend **pas** du cœur : les conversions ↔ `Command`/`RoverEvent` sont dans l'adaptateur (`terrarover-remote::trp`, étape 5). | `snow` 0.10 (sans fonctionnalités par défaut), `postcard` 1, `serde`, `base64` 0.22, `zeroize` 1, `thiserror` |
 | `terrarover` | bin (+ lib pour les tests) | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml` 1, `tracing-subscriber` 0.3, `signal-hook` 0.4, `lexopt` 0.3 ; `linux-embedded-hal` (sous-commande `stop`, cibles Linux) ; `terrarover-sim` derrière la feature `sim` (**non** activée par défaut, ADR 0002 règle 5 : `--features sim`) |
 
 Justification détaillée et alternatives : ADR 0002. Points saillants :
@@ -145,6 +148,8 @@ terrarover/
 │   ├── terrarover-sim/
 │   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs,
 │   │            observer.rs}
+│   ├── terrarover-trp/                                 # protocole TRP sans E/S (aussi WASM)
+│   │   └── src/{lib.rs, error.rs, wire.rs, codec.rs, crypto.rs, session.rs, video.rs}
 │   ├── terrarover-remote/
 │   │   ├── src/{lib.rs, freenove/{mod.rs, protocol.rs, command_server.rs, video_server.rs}}
 │   │   └── tests/{command_server.rs, video_server.rs}   # TCP sur 127.0.0.1, port 0
