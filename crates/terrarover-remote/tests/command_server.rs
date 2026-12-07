@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use terrarover_core::command::{Command, DriveCommand, ModeKind};
+use terrarover_core::command::{Command, DriveCommand, ModeKind, Request};
 use terrarover_core::event::{RoverEvent, Telemetry};
 use terrarover_core::ports::WheelSpeeds;
 use terrarover_core::state::RoverState;
@@ -18,7 +18,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Fixture {
     handle: ServerHandle,
-    commands: Receiver<Command>,
+    commands: Receiver<Request>,
     events: SyncSender<RoverEvent>,
 }
 
@@ -47,11 +47,15 @@ fn connect(fixture: &Fixture) -> TcpStream {
     stream
 }
 
+/// Next command; the Freenove client never waits for an outcome, so every
+/// request must be anonymous (ADR 0016).
 fn next_command(fixture: &Fixture) -> Command {
-    fixture
+    let request = fixture
         .commands
         .recv_timeout(TIMEOUT)
-        .expect("no command received in time")
+        .expect("no command received in time");
+    assert_eq!(request.id, None, "Freenove requests carry no identifier");
+    request.command
 }
 
 fn telemetry() -> RoverEvent {

@@ -6,9 +6,10 @@
 //!
 //! While a client is connected, the thread loops on a socket read bounded by
 //! the poll interval, so that every iteration can also:
-//! - forward the parsed [`Command`]s with `try_send` (the control loop is never
-//!   blocked by the network; a full queue drops an ordinary command with a
-//!   warning, but a [`Command::Stop`] is retried like `LinkLost`, see below);
+//! - forward the parsed [`Command`]s, as anonymous [`Request`]s (ADR 0016),
+//!   with `try_send` (the control loop is never blocked by the network; a
+//!   full queue drops an ordinary command with a warning, but a
+//!   [`Command::Stop`] is retried like `LinkLost`, see below);
 //! - send the telemetry received on the [`RoverEvent`] channel, encoded by the
 //!   connection [`Session`];
 //! - notice a stop request.
@@ -33,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::time::{Duration, Instant};
 
-use terrarover_core::command::Command;
+use terrarover_core::command::{Command, Request};
 use terrarover_core::event::RoverEvent;
 
 use super::keepalive::{self, KeepaliveSupport, TcpKeepalive};
@@ -130,7 +131,7 @@ impl FreenoveRemoteServer {
     /// [`RemoteError::Spawn`] if the thread cannot be created.
     pub fn spawn(
         self,
-        commands: SyncSender<Command>,
+        commands: SyncSender<Request>,
         events: Receiver<RoverEvent>,
     ) -> Result<ServerHandle, RemoteError> {
         let local_addr = self.local_addr;
@@ -142,7 +143,7 @@ impl FreenoveRemoteServer {
     /// Serves clients on the current thread until `stop` becomes `true`.
     pub fn run(
         &self,
-        commands: &SyncSender<Command>,
+        commands: &SyncSender<Request>,
         events: &Receiver<RoverEvent>,
         stop: &AtomicBool,
     ) {
@@ -173,7 +174,7 @@ impl FreenoveRemoteServer {
         &self,
         mut stream: TcpStream,
         peer: SocketAddr,
-        commands: &SyncSender<Command>,
+        commands: &SyncSender<Request>,
         events: &Receiver<RoverEvent>,
         stop: &AtomicBool,
     ) {
@@ -273,7 +274,7 @@ fn configure_client(
 fn forward_line(
     line: Result<&str, super::ProtocolError>,
     session: &mut Session,
-    commands: &SyncSender<Command>,
+    commands: &SyncSender<Request>,
     peer: SocketAddr,
     stop: &AtomicBool,
     retry: Duration,
@@ -291,10 +292,11 @@ fn forward_line(
         send_reliably(commands, command, stop, retry);
         return;
     }
-    match commands.try_send(command) {
+    // Freenove never waits for an outcome: anonymous request (ADR 0016).
+    match commands.try_send(command.into()) {
         Ok(()) => {}
-        Err(TrySendError::Full(command)) => {
-            tracing::warn!(?command, "command queue full, command dropped");
+        Err(TrySendError::Full(request)) => {
+            tracing::warn!(command = ?request.command, "command queue full, command dropped");
         }
         Err(TrySendError::Disconnected(_)) => {
             tracing::warn!("control loop gone, command dropped");
@@ -307,20 +309,21 @@ fn forward_line(
 /// unlike an ordinary command it must not be lost. Gives up only if the
 /// control loop is gone or a stop of the server is requested.
 fn send_reliably(
-    commands: &SyncSender<Command>,
-    mut command: Command,
+    commands: &SyncSender<Request>,
+    command: Command,
     stop: &AtomicBool,
     retry: Duration,
 ) {
+    let mut request = Request::from(command);
     loop {
-        match commands.try_send(command) {
+        match commands.try_send(request) {
             Ok(()) | Err(TrySendError::Disconnected(_)) => return,
             Err(TrySendError::Full(returned)) => {
                 if stop.load(Ordering::SeqCst) {
-                    tracing::warn!(command = ?returned, "server stopping before the command could be queued");
+                    tracing::warn!(command = ?returned.command, "server stopping before the command could be queued");
                     return;
                 }
-                command = returned;
+                request = returned;
                 std::thread::sleep(retry);
             }
         }
@@ -399,13 +402,13 @@ mod tests {
 
     #[test]
     fn link_lost_is_retried_until_queued() {
-        let (tx, rx) = sync_channel(1);
-        tx.try_send(Command::Stop).unwrap();
+        let (tx, rx) = sync_channel::<Request>(1);
+        tx.try_send(Command::Stop.into()).unwrap();
         let stop = AtomicBool::new(false);
         let consumer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            let first = rx.recv().unwrap();
-            let second = rx.recv().unwrap();
+            let first = rx.recv().unwrap().command;
+            let second = rx.recv().unwrap().command;
             (first, second)
         });
         send_reliably(&tx, Command::LinkLost, &stop, Duration::from_millis(1));
@@ -415,7 +418,7 @@ mod tests {
     #[test]
     fn link_lost_gives_up_on_stop_or_disconnection() {
         let (tx, rx) = sync_channel(1);
-        tx.try_send(Command::Stop).unwrap();
+        tx.try_send(Command::Stop.into()).unwrap();
         send_reliably(
             &tx,
             Command::LinkLost,
@@ -442,7 +445,9 @@ mod tests {
         forward_line(Ok("CMD_POWER"), &mut session, &tx, peer, &stop, retry);
         forward_line(Ok("CMD_BUZZER#1"), &mut session, &tx, peer, &stop, retry);
         assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
+            rx.try_iter()
+                .map(|request| request.command)
+                .collect::<Vec<_>>(),
             [Command::SetBuzzer(true)]
         );
     }
@@ -457,21 +462,23 @@ mod tests {
         forward_line(Ok("CMD_BUZZER#1"), &mut session, &tx, peer, &stop, retry);
         forward_line(Ok("CMD_BUZZER#0"), &mut session, &tx, peer, &stop, retry);
         assert_eq!(
-            rx.try_iter().collect::<Vec<_>>(),
+            rx.try_iter()
+                .map(|request| request.command)
+                .collect::<Vec<_>>(),
             [Command::SetBuzzer(true)]
         );
     }
 
     #[test]
     fn stop_is_retried_while_the_queue_is_full() {
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel::<Request>(1);
         let mut session = Session::new();
         let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
         let stop = AtomicBool::new(false);
-        tx.try_send(Command::SetBuzzer(true)).unwrap();
+        tx.try_send(Command::SetBuzzer(true).into()).unwrap();
         let consumer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
-            [rx.recv().unwrap(), rx.recv().unwrap()]
+            [rx.recv().unwrap().command, rx.recv().unwrap().command]
         });
         // `CMD_MOTOR#0#0#0#0` (key released) must reach the rover.
         forward_line(

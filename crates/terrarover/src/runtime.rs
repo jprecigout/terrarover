@@ -3,13 +3,16 @@
 //! | Thread | Role | Communication |
 //! |---|---|---|
 //! | caller (`main`) | start, signals ([`SignalHandler`]), ordered shutdown, `join` | sends `Shutdown` |
-//! | `control` | sole owner of the [`Rover`]: drains the commands, `tick()`, heartbeat, every 50 ms on absolute deadlines | `Receiver<Command>`, observers |
-//! | `supervisor` | [`Supervisor`]: loop watchdog, repeated cut-off while the [`TripFlag`] is raised | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Command>` |
-//! | `remote-cmd` | Freenove command server | `SyncSender<Command>`, `Receiver<RoverEvent>` |
+//! | `control` | sole owner of the [`Rover`]: drains the commands, `tick()`, heartbeat, every 50 ms on absolute deadlines | `Receiver<Request>`, observers |
+//! | `supervisor` | [`Supervisor`]: loop watchdog, repeated cut-off while the [`TripFlag`] is raised | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Request>` |
+//! | `remote-cmd` | Freenove command server | `SyncSender<Request>`, `Receiver<RoverEvent>` |
 //! | `remote-video` | Freenove video server | `Arc<dyn Camera>` |
 //!
 //! Every queue is bounded (`sync_channel`) and every producer uses
-//! `try_send`, so the control loop never waits for the network.
+//! `try_send`, so the control loop never waits for the network. The command
+//! queue carries [`Request`]s: a request with an identifier gets its outcome
+//! back as `RoverEvent::CommandOutcome` (ADR 0016); every producer of this
+//! module sends anonymous requests.
 //!
 //! Shutdown is ordered: `Shutdown` is queued, the control loop finishes its
 //! safe-stop sequence and drops the rover (motors braked, then the drive
@@ -30,7 +33,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use terrarover_core::command::Command;
+use terrarover_core::command::{Command, Request};
 use terrarover_core::event::{IndicatorObserver, IndicatorPorts, RoverObserver};
 use terrarover_core::ports::{Camera, CameraSettings, Clock, EmergencyStop};
 use terrarover_core::safety::{Heartbeat, LoopWatchdog, TripFlag};
@@ -75,7 +78,7 @@ impl std::fmt::Debug for RuntimeParts {
 /// RAII pattern: dropping it performs the ordered shutdown if
 /// [`Runtime::shutdown`] was not called, then cuts every actuator output.
 pub struct Runtime {
-    commands: SyncSender<Command>,
+    commands: SyncSender<Request>,
     control: Option<JoinHandle<()>>,
     /// Never receives anything: the control thread holds the sender, so the
     /// channel disconnects exactly when that thread ends, even by panic.
@@ -217,7 +220,7 @@ impl Runtime {
 
     /// Sender of the command queue (same queue as the network and the supervisor).
     #[must_use]
-    pub fn commands(&self) -> SyncSender<Command> {
+    pub fn commands(&self) -> SyncSender<Request> {
         self.commands.clone()
     }
 
@@ -343,7 +346,7 @@ impl Runtime {
         }
         self.shutdown_sent = true;
         let deadline = Instant::now() + self.shutdown_timeout;
-        while let Err(TrySendError::Full(_)) = self.commands.try_send(Command::Shutdown) {
+        while let Err(TrySendError::Full(_)) = self.commands.try_send(Command::Shutdown.into()) {
             if Instant::now() >= deadline {
                 tracing::error!("command queue full, Shutdown not queued");
                 return;
@@ -412,7 +415,7 @@ pub struct Supervisor {
     heartbeat: Arc<Heartbeat>,
     trip_flag: Arc<TripFlag>,
     emergency: Arc<dyn EmergencyStop>,
-    commands: SyncSender<Command>,
+    commands: SyncSender<Request>,
     clock: Arc<dyn Clock>,
     notify_pending: bool,
     cut_failing: bool,
@@ -446,7 +449,7 @@ impl Supervisor {
         heartbeat: Arc<Heartbeat>,
         trip_flag: Arc<TripFlag>,
         emergency: Arc<dyn EmergencyStop>,
-        commands: SyncSender<Command>,
+        commands: SyncSender<Request>,
         clock: Arc<dyn Clock>,
     ) -> Self {
         Self {
@@ -478,7 +481,7 @@ impl Supervisor {
             SupervisorStatus::Healthy
         };
         if self.notify_pending {
-            match self.commands.try_send(Command::WatchdogTripped) {
+            match self.commands.try_send(Command::WatchdogTripped.into()) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => self.notify_pending = false,
                 // Retried at the next period; the outputs stay cut meanwhile.
                 Err(TrySendError::Full(_)) => {}
@@ -511,7 +514,7 @@ impl Supervisor {
 
 /// Body of the `control` thread.
 struct ControlLoop {
-    commands: Receiver<Command>,
+    commands: Receiver<Request>,
     heartbeat: Arc<Heartbeat>,
     trip_flag: Arc<TripFlag>,
     clock: Arc<dyn Clock>,
@@ -552,12 +555,12 @@ impl ControlLoop {
     fn drain_commands(&self, rover: &mut Rover) {
         loop {
             match self.commands.try_recv() {
-                Ok(command) => apply_command(rover, command, &self.trip_flag),
+                Ok(request) => apply_request(rover, request, &self.trip_flag),
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
                     // Nobody can send commands any more: stop safely.
                     if rover.state() != RoverState::ShuttingDown {
-                        apply_command(rover, Command::Shutdown, &self.trip_flag);
+                        apply_request(rover, Command::Shutdown.into(), &self.trip_flag);
                     }
                     return;
                 }
@@ -566,15 +569,16 @@ impl ControlLoop {
     }
 }
 
-/// Applies one command; lowers the trip flag when a `Resume` is accepted
+/// Applies one request; lowers the trip flag when a `Resume` is accepted
 /// from `Halted(LoopStalled)`, before the next tick (ADR 0011, point 4):
-/// `handle_command` never writes in that case (ADR 0013), so the order
+/// `handle_request` never writes in that case (ADR 0013), so the order
 /// "flag lowered, then write" holds.
-fn apply_command(rover: &mut Rover, command: Command, trip_flag: &TripFlag) {
-    let resumes_stall =
-        command == Command::Resume && rover.state() == RoverState::Halted(HaltReason::LoopStalled);
-    // A refusal is already published as `RoverEvent::CommandRejected`.
-    if rover.handle_command(command).is_ok() && resumes_stall {
+fn apply_request(rover: &mut Rover, request: Request, trip_flag: &TripFlag) {
+    let resumes_stall = request.command == Command::Resume
+        && rover.state() == RoverState::Halted(HaltReason::LoopStalled);
+    // A refusal is already published as `RoverEvent::CommandRejected` (and
+    // `CommandOutcome` when the request carries an identifier).
+    if rover.handle_request(request).is_ok() && resumes_stall {
         trip_flag.clear();
         tracing::info!("watchdog trip cleared by Resume");
     }
@@ -684,7 +688,7 @@ mod tests {
         stop: Arc<CountingStop>,
         heartbeat: Arc<Heartbeat>,
         trip_flag: Arc<TripFlag>,
-        commands: Receiver<Command>,
+        commands: Receiver<Request>,
     }
 
     fn fixture(queue: usize) -> Fixture {
@@ -735,7 +739,10 @@ mod tests {
         assert_eq!(f.supervisor.check(), SupervisorStatus::Holding);
         assert_eq!(f.stop.0.load(Ordering::SeqCst), 3);
         assert_eq!(
-            f.commands.try_iter().collect::<Vec<_>>(),
+            f.commands
+                .try_iter()
+                .map(|request| request.command)
+                .collect::<Vec<_>>(),
             [Command::WatchdogTripped]
         );
         // Flag lowered by the runtime after Resume, loop beating again.
@@ -750,13 +757,16 @@ mod tests {
     #[test]
     fn notification_is_retried_while_the_queue_is_full() {
         let mut f = fixture(1);
-        f.supervisor.commands.try_send(Command::Stop).unwrap();
+        f.supervisor
+            .commands
+            .try_send(Command::Stop.into())
+            .unwrap();
         f.heartbeat.beat(Timestamp::default());
         f.clock.set_ms(1_000);
         assert_eq!(f.supervisor.check(), SupervisorStatus::Tripped);
-        assert_eq!(f.commands.try_recv(), Ok(Command::Stop));
+        assert_eq!(f.commands.try_recv(), Ok(Command::Stop.into()));
         assert_eq!(f.supervisor.check(), SupervisorStatus::Holding);
-        assert_eq!(f.commands.try_recv(), Ok(Command::WatchdogTripped));
+        assert_eq!(f.commands.try_recv(), Ok(Command::WatchdogTripped.into()));
         assert_eq!(f.supervisor.check(), SupervisorStatus::Holding);
         assert!(f.commands.try_recv().is_err());
     }

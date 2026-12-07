@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use terrarover::config::Config;
 use terrarover::runtime::Runtime;
 use terrarover::sim::{ClockPump, compose};
-use terrarover_core::command::{Command, DriveCommand};
+use terrarover_core::command::{Command, DriveCommand, Request, RequestIds};
+use terrarover_core::event::RoverEvent;
 use terrarover_core::ports::{Drivetrain, PortError, WheelSpeeds};
 use terrarover_core::state::{HaltReason, RoverState};
 use terrarover_core::units::Speed;
@@ -218,10 +219,13 @@ fn stalled_control_loop_trips_the_watchdog_until_resume() {
     let commands = running.runtime.commands();
     let trip_flag = running.runtime.trip_flag();
     commands
-        .send(Command::Drive(DriveCommand::Arcade {
-            throttle: Speed::from_ratio_saturating(0.5),
-            turn: Speed::ZERO,
-        }))
+        .send(
+            Command::Drive(DriveCommand::Arcade {
+                throttle: Speed::from_ratio_saturating(0.5),
+                turn: Speed::ZERO,
+            })
+            .into(),
+        )
         .unwrap();
     wait_until("wheels driven", || {
         all_wheels(&running.world, driven_forward)
@@ -241,9 +245,23 @@ fn stalled_control_loop_trips_the_watchdog_until_resume() {
     // Still cut while the flag is raised.
     assert!(trip_flag.is_raised());
 
-    commands.send(Command::Resume).unwrap();
+    // Correlated `Resume`, as the TRP adapter will send it (ADR 0016): the
+    // trip flag must still be lowered, and the outcome reported.
+    let resume = RequestIds::new().next();
+    commands
+        .send(Request::correlated(resume, Command::Resume))
+        .unwrap();
     wait_until("flag lowered and rover idle", || {
         !trip_flag.is_raised() && running.recorder.states().last() == Some(&RoverState::Idle)
+    });
+    wait_until("Resume outcome reported", || {
+        running.recorder.count(|event| {
+            *event
+                == RoverEvent::CommandOutcome {
+                    id: resume,
+                    result: Ok(()),
+                }
+        }) == 1
     });
     // Writes are accepted again: the idle rover brakes its wheels.
     wait_until("wheels braked", || {

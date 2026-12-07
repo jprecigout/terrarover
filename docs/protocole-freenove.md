@@ -39,13 +39,13 @@ sequenceDiagram
     end
     CL->>CS: CMD_POWER (au démarrage puis toutes les 60 s)
     CL->>CS: CMD_MOTOR#1500#1500#1500#1500 (appui sur W)
-    CS->>RT: try_send(Command::Drive(Wheels))
+    CS->>RT: try_send(Request anonyme : Command::Drive(Wheels))
     CL->>CS: CMD_MOTOR#0#0#0#0 (relâchement)
-    CS->>RT: try_send(Command::Stop)
+    CS->>RT: try_send(Request anonyme : Command::Stop)
     RT-->>CS: RoverEvent::Telemetry (canal borné)
     CS-->>CL: CMD_POWER#7.40
     CL--xCS: déconnexion
-    CS->>RT: Command::LinkLost (réessayée jusqu'à acceptation)
+    CS->>RT: Request anonyme : Command::LinkLost (réessayée jusqu'à acceptation)
     VS->>VS: Camera::stop
 ```
 

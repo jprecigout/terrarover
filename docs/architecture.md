@@ -31,7 +31,7 @@ flowchart LR
     end
 
     subgraph CORE["terrarover-core (aucune E/S)"]
-        CMD["Command"]
+        CMD["Request<br/>(Command + RequestId?)"]
         ROVER["Rover (Facade)"]
         SM["RoverState<br/>(machine d'états)"]
         MODES["DriveMode<br/>(Strategy)"]
@@ -47,10 +47,10 @@ flowchart LR
         OBS["Observateurs :<br/>LogObserver · ChannelObserver ·<br/>IndicatorObserver (possède Buzzer, LedStrip)"]
     end
 
-    REMOTE -->|Command| CMD
+    REMOTE -->|"Request anonyme"| CMD
     SIGNALS -->|"Command::Shutdown"| CMD
     SUPERV -->|"Command::WatchdogTripped"| CMD
-    TESTS -->|Command| CMD
+    TESTS -->|Request| CMD
     CMD --> ROVER
     ROVER --> SM
     ROVER --> MODES
@@ -225,7 +225,7 @@ serveur Python).
 | 8 | Coupure par `cut_all()` en cas de panique | `CutOffGuard` (RAII) dans `Runtime` : `cut_all()` à la destruction du runtime **dans tous les cas**, y compris arrêt normal et échec de démarrage (`Rover::new` en erreur) | « Moteurs coupés en sortie même en cas d'erreur ou de panique » ; état final identique à celui de `terrarover stop` |
 | 9 | `Rover` possédé par le thread de contrôle | Construit (et abonné aux observateurs) par le thread appelant, puis déplacé dans le thread `control` | Une erreur d'initialisation est rendue par `Runtime::start` au lieu d'être découverte dans un thread |
 | 10 | — | Les serveurs réseau scrutent leur drapeau d'arrêt à la période de contrôle (50 ms) | Même temps de réaction que la boucle |
-| 11 | `ChannelObserver` relaie les événements | Ne relaie que `Telemetry` et `BatteryLow`, seuls utilisés par le protocole Freenove ; pertes comptées et journalisées à l'arrêt | Ne pas remplir la file avec des événements inutiles |
+| 11 | `ChannelObserver` relaie les événements | Un `ChannelObserver` **par adaptateur réseau**, abonné par `Rover::subscribe`, avec son propre filtre (`EventFilter`) : `ChannelObserver::new` utilise `freenove_events` (`Telemetry` et `BatteryLow`, seuls utilisés par le protocole Freenove), `ChannelObserver::with_filter` en choisit un autre (TRP, ADR 0015 § 9) ; pertes comptées et journalisées à l'arrêt | Ne pas remplir la file avec des événements inutiles ; chaque protocole reçoit ce dont il a besoin |
 | 12 | Feature `sim` | `sim` **non** activée par défaut (ADR 0002 règle 5) : `cargo run -p terrarover --features sim -- run --sim` ; le binaire de production n'embarque pas la simulation ; `run --sim` compose `SimWorld` (pièce de 4 m × 4 m, ligne, lumière) et un thread `sim-clock` (`ClockPump`) qui fait suivre le temps réel à la `ManualClock` (pas de 2 ms) | Faire tourner le binaire entier sur PC, client Freenove compris, sans alourdir le binaire du Pi ; écoute locale pour ne pas exposer une simulation pilotable au réseau |
 | 13 | Dépendance `terrarover-hardware` | Déclarée sans feature par défaut dans le workspace ; le binaire active `linux` uniquement pour les cibles Linux (`[target.'cfg(target_os = "linux")'.dependencies]`) | Le binaire compile hors Linux (simulation seule) |
 | 14 | `stop` : « ouvre le bus, écrit `ALL_LED_OFF` » | `PcaEmergencyStop` sur un `I2cdev` neuf (`hardware.board.i2c_bus`, `hardware.pwm.address`), sans reconfigurer la puce | Même chemin que l'arrêt d'urgence (ADR 0007) |
@@ -354,6 +354,7 @@ classDiagram
     class Rover {
         +new(ports, config) Result
         +handle_command(command) Result
+        +handle_request(request) Result
         +tick() RoverStatus
         +subscribe(observer)
         +shutdown()
@@ -937,6 +938,41 @@ pub enum CommandRejected {
     HaltCauseActive,
 }
 
+/// Correlation identifier of a request (Newtype). Only `RequestIds::next`
+/// creates one (ADR 0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(NonZeroU64);
+
+impl RequestId {
+    /// Raw value, for logs and wire formats.
+    pub const fn get(self) -> u64;
+}
+
+/// Allocator of unique identifiers, shared through an `Arc` to be injected by
+/// the composition root with its first consumer (step 5 of ADR 0015; lock-free
+/// counter).
+#[derive(Debug, Default)]
+pub struct RequestIds(AtomicU64);
+
+impl RequestIds {
+    pub const fn new() -> Self;
+    pub fn next(&self) -> RequestId;
+}
+
+/// What travels on the command channel: a command plus an optional
+/// correlation identifier (`None`: nobody waits for the outcome).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    pub id: Option<RequestId>,
+    pub command: Command,
+}
+
+impl Request {
+    pub const fn correlated(id: RequestId, command: Command) -> Self;
+}
+
+impl From<Command> for Request { /* anonymous request */ }
+
 /// Reason for a safety intervention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -994,6 +1030,14 @@ pub enum RoverEvent {
         command: Command,
         /// Why it was refused.
         reason: CommandRejected,
+    },
+    /// Outcome of a request that carried an identifier (ADR 0016); published
+    /// after `CommandRejected` when the request was refused.
+    CommandOutcome {
+        /// Identifier of the request.
+        id: RequestId,
+        /// Result of the state machine.
+        result: Result<(), CommandRejected>,
     },
     /// A safety rule intervened.
     SafetyTripped(SafetyTrip),
@@ -1164,7 +1208,8 @@ pub enum RoverError {
 /// Application facade of the rover: the single entry point used by the runtime.
 ///
 /// Facade pattern: hides ports, state machine, modes and safety rules behind
-/// `handle_command` / `tick`. Owns its ports; dropping it brakes the motors (RAII).
+/// `handle_command` (`handle_request` for correlated requests) / `tick`. Owns
+/// its ports; dropping it brakes the motors (RAII).
 pub struct Rover { /* private fields */ }
 
 impl Rover {
@@ -1191,6 +1236,13 @@ impl Rover {
     /// Returns [`CommandRejected`] if the command is not allowed now; a
     /// [`RoverEvent::CommandRejected`] is emitted as well.
     pub fn handle_command(&mut self, command: Command) -> Result<(), CommandRejected>;
+
+    /// Like `handle_command`, then publishes `RoverEvent::CommandOutcome` if
+    /// the request carries an identifier (ADR 0016). Used by the control loop.
+    ///
+    /// # Errors
+    /// Same as `handle_command`.
+    pub fn handle_request(&mut self, request: Request) -> Result<(), CommandRejected>;
 
     /// Runs one control cycle. Never fails: port errors become state transitions
     /// (`Halted(Fault)`) and events.
@@ -1238,7 +1290,7 @@ sequenceDiagram
     participant AC as Ports actionneurs
     participant OB as RoverObserver
 
-    RT->>RV: handle_command(cmd) pour chaque Command reçue
+    RT->>RV: handle_request(req) pour chaque Request reçue
     RT->>RV: tick()
     RV->>SF: vérifier Deadline commande/lien, batterie
     alt règle de sûreté déclenchée
@@ -1307,20 +1359,20 @@ sequenceDiagram
     autonumber
     participant CL as Client Freenove
     participant RS as FreenoveRemoteServer
-    participant CH as canal Command (borné)
+    participant CH as canal Request (borné)
     participant RT as runtime
     participant RV as Rover
 
     CL->>RS: ligne CMD_MOTOR avec 4 duty à 2000
     RS->>RS: parse → Command::Drive(Wheels(0.49 ×4))
-    RS->>CH: try_send(Command)
+    RS->>CH: try_send(Request anonyme : Command, id None)
     RT->>CH: try_recv() (vidage à chaque cycle)
-    RT->>RV: handle_command(Drive)
+    RT->>RV: handle_request(Drive)
     Note over RV: Idle → Active(Manual), commande horodatée
     RT->>RV: tick() → set_wheels
     Note over CL,RS: le client se tait ou se déconnecte
     RS->>CH: Command::LinkLost (fin de connexion, erreur d'E/S, keepalive TCP / TCP_USER_TIMEOUT ≈ 5 s ou silence > remote.idle_timeout)
-    RT->>RV: handle_command(LinkLost)
+    RT->>RV: handle_request(LinkLost)
     RV->>RV: Active → Idle, brake()
 ```
 
@@ -1459,7 +1511,7 @@ sequenceDiagram
     participant TF as TripFlag
     participant AD as PcaDrivetrain / PcaServo
     participant ES as PcaEmergencyStop (fd I²C dédié)
-    participant CH as canal Command
+    participant CH as canal Request
 
     loop toutes les 50 ms
         CT->>HB: beat(now)
@@ -1475,7 +1527,7 @@ sequenceDiagram
     end
     Note over AD: avant chaque écriture : is_raised() ? alors refus (PortError Unavailable)
     CT->>CH: la boucle reprend, vide le canal
-    CT->>CT: handle_command(WatchdogTripped) → Halted(LoopStalled), aucune écriture
+    CT->>CT: handle_request(WatchdogTripped) → Halted(LoopStalled), aucune écriture
     Note over CT: plus tard : Resume accepté → le runtime appelle TripFlag.clear()
     SV->>TF: is_raised() faux → fin des coupures répétées
 ```
@@ -1579,7 +1631,7 @@ sequenceDiagram
 
     OS->>MN: SIGTERM
     MN->>CT: Command::Shutdown
-    CT->>RV: handle_command(Shutdown) puis tick()
+    CT->>RV: handle_request(Shutdown) puis tick()
     RV->>DT: brake()
     RV->>RV: tête au centre puis release(), StateChanged vers ShuttingDown (IndicatorObserver éteint LED et buzzer)
     RV-->>CT: RoverStatus { finished: true }
@@ -1615,9 +1667,9 @@ Modèle synchrone à threads (ADR 0003) :
 | Thread | Rôle | Cadence | Communication |
 |---|---|---|---|
 | `main` | Construction, signaux (`SignalHandler`, scruté toutes les 100 ms), arrêt ordonné, `join` | événementielle | envoie `Shutdown` |
-| `control` | Possède `Rover` ; vide le canal, `tick()`, battement | 50 ms, échéances absolues (pas de dérive) | `Receiver<Command>` ; observateurs |
-| `supervisor` | `LoopWatchdog` sur le battement ; coupure répétée tant que le drapeau est levé | 50 ms | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Command>` (`WatchdogTripped`) |
-| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Command>` ; `Receiver<RoverEvent>` |
+| `control` | Possède `Rover` ; vide le canal, `tick()`, battement | 50 ms, échéances absolues (pas de dérive) | `Receiver<Request>` ; observateurs |
+| `supervisor` | `LoopWatchdog` sur le battement ; coupure répétée tant que le drapeau est levé | 50 ms | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Request>` (`WatchdogTripped`) |
+| `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Request>` ; `Receiver<RoverEvent>` |
 | `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<dyn Camera>` |
 | `camera-reader` | Lecture de `rpicam-vid` (stdout), découpage JPEG | fps caméra | emplacement unique « dernière image » |
 | processus `rpicam-vid` | Capture et encodage MJPEG | 15 fps | tube stdout |
@@ -1757,7 +1809,7 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 
 - Protocole maison TRP à côté du protocole Freenove : client navigateur servi en HTTPS,
   WebSocket + Noise `NNpsk0` (clé partagée), heartbeat, homme mort, acquittements, vidéo ;
-  Freenove suspendu pendant une session TRP (ADR 0015, proposé). Seule modification du cœur :
-  corrélation des commandes (`Request`, `CommandOutcome`, ADR 0016, proposé).
+  Freenove suspendu pendant une session TRP (ADR 0015). Seule modification du cœur :
+  corrélation des commandes (`Request`, `CommandOutcome`, ADR 0016).
 - Mode de vision (`DriveMode` recevant des caractéristiques d'image calculées hors du cycle).
 - Navigation (planification) au-dessus des modes : nouveau module du cœur, mêmes ports.

@@ -4,6 +4,14 @@
 //! signal handler, loop-watchdog supervisor, tests) produces a [`Command`]
 //! that the [`Rover`](crate::rover::Rover) facade validates against its state.
 //! See `docs/design-patterns.md` § 5.
+//!
+//! A command travels to the control thread inside a [`Request`], which may
+//! carry a [`RequestId`]: the rover then reports the outcome of that very
+//! request with [`RoverEvent::CommandOutcome`](crate::event::RoverEvent::CommandOutcome)
+//! (ADR 0016). Identifiers come from one shared [`RequestIds`] allocator.
+
+use core::num::NonZeroU64;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ports::WheelSpeeds;
 use crate::units::{Angle, Rgb, Speed};
@@ -91,6 +99,95 @@ pub enum Command {
     Shutdown,
 }
 
+/// Correlation identifier of a [`Request`] (Newtype pattern).
+///
+/// Only [`RequestIds::next`] creates one, so that two adapters sharing the
+/// allocator never receive the same identifier (ADR 0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RequestId(NonZeroU64);
+
+impl RequestId {
+    /// Raw value, for logs and wire formats.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl From<RequestId> for u64 {
+    fn from(id: RequestId) -> Self {
+        id.get()
+    }
+}
+
+impl core::fmt::Display for RequestId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
+/// Allocator of unique [`RequestId`]s, shared by every adapter through an
+/// `Arc` to be injected by the composition root with its first consumer
+/// (step 5 of the ADR 0015 plan).
+///
+/// A lock-free counter: allocation never blocks a network thread.
+#[derive(Debug, Default)]
+pub struct RequestIds(AtomicU64);
+
+impl RequestIds {
+    /// Creates an allocator whose first identifier is 1.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Returns a fresh identifier, never returned before by this allocator.
+    ///
+    /// # Panics
+    /// Never in practice: the 64-bit counter would have to wrap, which takes
+    /// about 585 years at one billion requests per second (2^64 / 10^9 s).
+    #[must_use]
+    pub fn next(&self) -> RequestId {
+        // `Relaxed` is enough: only uniqueness matters, not the ordering with
+        // other memory operations.
+        let value = self.0.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        // Invariant: `value` is 0 only after 2^64 allocations (see # Panics).
+        RequestId(NonZeroU64::new(value).expect("request identifier counter wrapped"))
+    }
+}
+
+/// A [`Command`] on its way to the control thread, with an optional
+/// correlation identifier.
+///
+/// `id: None` means that nobody waits for the outcome (Freenove protocol,
+/// loop-watchdog supervisor, signals, streamed drive orders).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    /// Correlation identifier; when present, the rover publishes
+    /// [`RoverEvent::CommandOutcome`](crate::event::RoverEvent::CommandOutcome).
+    pub id: Option<RequestId>,
+    /// The command itself.
+    pub command: Command,
+}
+
+impl Request {
+    /// A request whose outcome is reported under `id`.
+    #[must_use]
+    pub const fn correlated(id: RequestId, command: Command) -> Self {
+        Self {
+            id: Some(id),
+            command,
+        }
+    }
+}
+
+impl From<Command> for Request {
+    /// An anonymous request: no outcome event.
+    fn from(command: Command) -> Self {
+        Self { id: None, command }
+    }
+}
+
 /// Why a command was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 #[non_exhaustive]
@@ -119,6 +216,45 @@ mod tests {
         assert_eq!(a.clone(), a);
         assert_ne!(a, Command::Stop);
         assert_eq!(HeadPose::default(), HeadPose::CENTER);
+    }
+
+    #[test]
+    fn request_ids_are_unique_and_start_at_one() {
+        let ids = RequestIds::new();
+        let first = ids.next();
+        let second = ids.next();
+        assert_eq!(first.get(), 1);
+        assert_eq!(second.get(), 2);
+        assert!(first < second);
+        assert_eq!(u64::from(second), 2);
+        assert_eq!(second.to_string(), "#2");
+    }
+
+    #[test]
+    fn request_ids_are_unique_across_threads() {
+        let ids = std::sync::Arc::new(RequestIds::default());
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let ids = std::sync::Arc::clone(&ids);
+                std::thread::spawn(move || (0..1_000).map(|_| ids.next()).collect::<Vec<_>>())
+            })
+            .collect();
+        let mut all: Vec<_> = handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), 4_000);
+    }
+
+    #[test]
+    fn requests_from_commands_are_anonymous() {
+        let request = Request::from(Command::Stop);
+        assert_eq!(request.id, None);
+        assert_eq!(request.command, Command::Stop);
+        let id = RequestIds::new().next();
+        assert_eq!(Request::correlated(id, Command::Stop).id, Some(id));
     }
 
     #[test]
