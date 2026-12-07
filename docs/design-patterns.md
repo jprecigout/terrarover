@@ -4,23 +4,24 @@ Chaque pattern de ce document est **nommé dans le doc-comment** du type concern
 (ex. `/// Strategy pattern: ...`). Ajouter un pattern au code sans mettre à jour ce fichier rend
 le travail incomplet (`CLAUDE.md`). Un pattern n'est retenu que s'il simplifie le code.
 
-**État d'implémentation** : les patterns de `terrarover-core` et `terrarover-sim` sont en place
-dans le code aux chemins indiqués ci-dessous ; ceux de `terrarover-hardware`,
+**État d'implémentation** : les patterns de `terrarover-core`, `terrarover-sim` et
+`terrarover-hardware` sont en place dans le code aux chemins indiqués ci-dessous ; ceux de
 `terrarover-remote` et du binaire sont encore à l'état de conception (crates non créés).
 
 | Pattern | Module | En une phrase |
 |---|---|---|
 | [Ports & Adapters](#1-ports--adapters-architecture-hexagonale) | tout le workspace | Le cœur ne voit que des traits. |
-| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}` ; prévu : `terrarover_hardware::*`, `terrarover_remote::freenove` | Traduire un matériel ou un protocole vers un port. |
+| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}` ; prévu : `terrarover_remote::freenove` | Traduire un matériel ou un protocole vers un port. |
 | [Strategy](#3-strategy) | `terrarover_core::modes::{manual, obstacle, line, light}` | Un mode de conduite = un objet interchangeable. |
 | [Factory](#3-bis-factory-fabrique-simple) | `terrarover_core::modes::create` | Un `ModeKind` → la stratégie configurée. |
 | [State](#4-state) | `terrarover_core::state` | Cycle de vie du rover par `enum` et transition pure. |
 | [Command](#5-command) | `terrarover_core::command` | Les ordres sont des données. |
 | [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer` | Diffuser les événements sans couplage. |
 | [Facade](#7-facade) | `terrarover_core::rover` | `Rover` : deux méthodes pour tout piloter. |
-| [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder` ; prévu : `terrarover_hardware::builder` | Construire un ensemble cohérent d'adaptateurs. |
-| [Newtype](#9-newtype) | `terrarover_core::units` ; prévu : `terrarover_hardware::chips` | Unités et grandeurs matérielles typées. |
-| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator` ; prévu : `terrarover_hardware::{drivetrain, camera}` | Libérer = mettre en sécurité. |
+| [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
+| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}` | Unités et grandeurs matérielles typées. |
+| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}` | Libérer = mettre en sécurité. |
+| [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 
 ---
 
@@ -45,7 +46,12 @@ flowchart LR
 - **Où** :
   - `terrarover_hardware::drivetrain::PcaDrivetrain`, `servo::PcaServo`, `analog::{AdcBattery, AdcLightSensor}`,
     `ultrasonic::HcSr04`, `line::IrLineSensor`, `buzzer::GpioBuzzer`, `leds::SpiWs2812`,
-    `camera::RpicamCamera`, `emergency::PcaEmergencyStop` ;
+    `camera::RpicamCamera`, `emergency::PcaEmergencyStop` (implémentés) ; ils sont génériques sur
+    les traits `embedded-hal` (`I2c`, `SpiDevice`, `InputPin`, `OutputPin`) ou sur le trait interne
+    `ultrasonic::EchoPins`, ce qui permet de tester leur logique avec `embedded-hal-mock` ou un
+    faux local ; les implémentations Linux de ces traits sont `linux_embedded_hal::{I2cdev,
+    SpidevDevice}` et `terrarover_hardware::gpio::{CdevInput, CdevOutput, CdevEchoPins}`
+    (`gpiocdev`, feature `linux`) ;
   - `terrarover_sim::actuators::{SimDrivetrain, SimServo, SimEmergencyStop, SimBuzzer, SimLedStrip}`,
     `terrarover_sim::sensors::{SimDistanceSensor, SimLineSensor, SimLightSensor, SimBatteryMonitor}`,
     `terrarover_sim::camera::SimCamera`, `terrarover_sim::clock::ManualClock` (port `Clock`
@@ -72,12 +78,15 @@ classDiagram
     class PcaDrivetrain {
         -pca: Pca9685
         -map: MotorChannelMap
-        -last: per-channel cache
+        -cache: per-channel Ticks
+        -trip_flag: Arc~TripFlag~
         +set_wheels(speeds) Result
     }
     class Pca9685 {
         <<generic over embedded-hal I2c>>
-        +set_duty(PwmChannel, Duty) Result
+        +init(i2c, address, frequency, delay) Result
+        +attach(i2c, address, frequency) Pca9685
+        +set_channels(first PwmChannel, ticks) Result
         +all_off() Result
     }
     class SimDrivetrain {
@@ -316,12 +325,17 @@ flowchart LR
 ## 8. Builder
 
 - **Où** :
-  - `terrarover_hardware::builder::HardwareBuilder` : à partir de `HardwareConfig`, ouvre le bus
-    I²C une seule fois et le partage (`embedded-hal-bus`), initialise le PCA9685 à 50 Hz **avant**
-    de créer les adaptateurs moteurs et servos, choisit les coefficients ADC selon la version du
-    PCB, transmet le `TripFlag` aux adaptateurs PCA9685, ouvre un descripteur I²C séparé pour
-    `PcaEmergencyStop`, puis rend un `HardwarePorts` (contenant `RoverPorts`, `IndicatorPorts`
-    — buzzer et LED destinés à `IndicatorObserver` — et `Arc<dyn Camera>`) ;
+  - `terrarover_hardware::builder::HardwareBuilder` (implémenté, feature `linux`) :
+    `HardwareBuilder::new(config, trip_flag).clock(clock).build()`. À partir de `HardwareConfig`,
+    valide la configuration, ouvre le bus I²C une seule fois et le partage (`bus::SharedI2c`,
+    § 11), initialise le PCA9685 (sorties coupées, 50 Hz) **avant** de créer les adaptateurs
+    moteurs et servos, choisit les coefficients ADC selon la version du PCB, transmet le
+    `TripFlag` aux adaptateurs PCA9685, réclame les lignes GPIO (refus explicite d'une ligne déjà
+    utilisée, par exemple la console série sur GPIO14/15), ouvre le SPI des LED, ouvre un
+    descripteur I²C séparé pour `PcaEmergencyStop`, puis rend un `HardwarePorts` (contenant
+    `RoverPorts`, `IndicatorPorts` — buzzer et LED destinés à `IndicatorObserver` — et
+    `Option<Arc<dyn Camera>>`, caméra non démarrée) ; en cas d'échec, les adaptateurs déjà créés
+    sont détruits (moteurs à 0 par RAII) ;
   - `terrarover_sim::world::SimWorldBuilder` (implémenté) : décrit un scénario (pose initiale,
     murs, tracé de ligne, source lumineuse, tension batterie, paramètres physiques, `TripFlag`
     partagé) et produit un `SimWorld` dont tous les adaptateurs simulés sont reliés au même monde
@@ -354,7 +368,7 @@ sequenceDiagram
     end
 ```
 
-Construction prévue côté matériel :
+Construction côté matériel (`terrarover_hardware::builder`) :
 
 ```mermaid
 sequenceDiagram
@@ -362,13 +376,17 @@ sequenceDiagram
     participant B as HardwareBuilder
     participant I as I2cdev /dev/i2c-1
     participant P as Pca9685
-    M->>B: HardwareBuilder::new(&config, trip_flag)
-    B->>I: ouverture (partagée via ArcMutexDevice)
-    B->>P: Pca9685::init(bus, 0x40, 50 Hz)
-    B->>B: PcaDrivetrain, PcaServo ×2, AdcBattery, AdcLightSensor
-    B->>B: HcSr04, IrLineSensor, GpioBuzzer, SpiWs2812, RpicamCamera
+    participant G as gpiocdev /dev/gpiochip0
+    M->>B: HardwareBuilder::new(config, trip_flag).clock(clock)
+    M->>B: build()
+    B->>B: config.validate()
+    B->>I: ouverture (partagée via SharedI2c)
+    B->>P: Pca9685::init(bus, 0x40, 50 Hz) : ALL_LED_OFF, prescaler 121
+    B->>B: PcaDrivetrain, PcaServo ×2 (TripFlag), AdcBattery, AdcLightSensor
+    B->>G: lignes libres ? puis requêtes (IR, HC-SR04, buzzer)
+    B->>B: SpiWs2812 (/dev/spidev0.0), RpicamCamera (non démarrée)
     B->>I: second descripteur pour PcaEmergencyStop
-    B-->>M: HardwarePorts
+    B-->>M: HardwarePorts { rover, indicators, camera }
 ```
 
 ## 9. Newtype
@@ -376,8 +394,11 @@ sequenceDiagram
 - **Où** :
   - `terrarover_core::units` (implémenté) : `Speed`, `Angle`, `Distance`, `Voltage`,
     `Timestamp`, `Rgb` (`Rgb` est un type valeur à trois champs, rangé avec les newtypes) ;
-  - `terrarover_hardware::chips` : `Duty` (±4095), `PwmChannel` (0–15), `PulseWidth` (µs),
-    `AdcChannel` (0–7).
+  - `terrarover_hardware::chips` (implémenté) : `PwmChannel` (0–15), `Ticks` (0–4095, durée
+    haute en 1/4096 de période), `PulseWidth` (µs), `AdcChannel` (0–7), `I2cAddress` (7 bits),
+    `PwmFrequency` (24–1526 Hz, plage du prescaler) ; `terrarover_hardware::drivetrain::Duty`
+    (±4095, rapport cyclique signé d'un moteur, seul point de conversion `Speed` → registre) ;
+    `terrarover_hardware::config::GpioLine` (offset de ligne GPIO).
 - **Pourquoi** : les erreurs typiques d'un robot sont des confusions d'unités (cm/mm, degrés
   Freenove 0–180 contre angle centré, duty contre ratio). Le type porte l'invariant (bornes) et
   la conversion (`TryFrom`) est l'unique endroit où une valeur brute entre.
@@ -397,12 +418,17 @@ flowchart LR
   - `impl Drop for Rover` (`terrarover_core::rover`) : exécute `shutdown()` s'il n'a pas déjà eu
     lieu — `brake()` des moteurs (`cut_all()` si le frein échoue), tête centrée puis relâchée,
     transition vers `ShuttingDown` notifiée aux observateurs (best effort, erreurs journalisées) ;
-  - `impl Drop for PcaDrivetrain` : canaux moteurs à 0 — dernier filet même si `Rover` n'existe pas
-    (outils, tests sur cible) ;
-  - `impl Drop for RpicamCamera` : arrêt propre de `rpicam-vid` — SIGTERM (`rustix`, sans `unsafe`),
-    attente bornée, puis `kill` + `wait` (capteur libéré proprement, pas de zombie) ;
+  - `impl Drop for PcaDrivetrain` (`terrarover_hardware::drivetrain`, implémenté) : canaux moteurs
+    à 0, en ignorant le cache et le `TripFlag` (écrire 0 ne peut jamais alimenter un moteur) —
+    dernier filet même si `Rover` n'existe pas (outils, tests sur cible) ;
+  - `impl Drop for RpicamCamera` (`terrarover_hardware::camera`, implémenté) : arrêt propre de
+    `rpicam-vid` — SIGTERM (`rustix`, sans `unsafe`), attente bornée, puis `kill` + `wait`
+    (capteur libéré proprement, pas de zombie) ;
+  - `impl Drop for GpioBuzzer` et `impl Drop for SpiWs2812` (`terrarover_hardware::{buzzer,
+    leds}`) : buzzer muet, LED éteintes, filet sous `IndicatorObserver` ;
   - `impl Drop for IndicatorObserver` (`terrarover_core::event::indicator`) : buzzer et LED éteints ;
-  - descripteurs GPIO `gpiocdev` : lignes libérées à la destruction de la requête.
+  - descripteurs GPIO `gpiocdev` (`terrarover_hardware::gpio`) : lignes libérées à la destruction
+    de la requête.
 - **Pourquoi** : la mise en sécurité est garantie sur tous les chemins de sortie qui déroulent
   la pile (retour normal, `?`, panique avec `panic = "unwind"`). Les chemins sans déroulement
   (SIGKILL, `abort`, plantage du noyau) sont couverts par d'autres couches (ADR 0007).
@@ -426,6 +452,48 @@ sequenceDiagram
     C->>C: si toujours vivant → kill + wait
 ```
 
+## 11. Proxy (bus I²C partagé)
+
+- **Où** : `terrarover_hardware::bus::SharedI2c<BUS>` — `Arc<Mutex<BUS>>` qui implémente le
+  trait `embedded_hal::i2c::I2c` en verrouillant le bus le temps d'une transaction.
+- **Pourquoi** : le PCA9685 (moteurs, deux servos) et l'ADS7830 (batterie, lumière) partagent
+  `/dev/i2c-1` ; chaque adaptateur reçoit son propre mandataire, clonable, `Send` et `'static`,
+  donc utilisable dans un `Box<dyn Port>` déplacé vers le thread de contrôle. L'ADR 0004 prévoyait
+  `embedded_hal_bus::i2c::ArcMutexDevice`, mais `embedded-hal-bus` 0.3.0 (dernière version) n'en
+  propose pas pour l'I²C : seulement des périphériques empruntés (`MutexDevice<'a>`…) et un
+  `RcDevice` non `Send`. `SharedI2c` en est l'équivalent possédé (≈ 30 lignes, même granularité
+  de verrou que `MutexDevice`). Un verrou empoisonné est récupéré : un thread paniqué ne doit pas
+  empêcher d'arrêter les moteurs.
+- **Hors proxy** : `PcaEmergencyStop` n'utilise **pas** `SharedI2c` mais son propre descripteur
+  (ADR 0007), pour rester opérant si le thread de contrôle est bloqué en tenant le verrou.
+- **Alternatives écartées** : `MutexDevice<'static>` sur un `Mutex` volontairement fuité
+  (`Box::leak`, refusé par l'ADR 0004) ; un `Arc<Mutex<I2cdev>>` manipulé directement par chaque
+  adaptateur (pilotes non génériques, non testables avec `embedded-hal-mock`) ; un thread
+  propriétaire du bus avec canal de requêtes (latence et complexité sans besoin).
+
+```mermaid
+classDiagram
+    class I2c {
+        <<trait embedded-hal>>
+        +write(address, bytes) Result
+        +read(address, buffer) Result
+    }
+    class SharedI2c {
+        -bus: Arc~Mutex~I2cdev~~
+        +clone() SharedI2c
+    }
+    class I2cdev {
+        <<linux-embedded-hal>>
+    }
+    class Pca9685
+    class Ads7830
+    I2c <|.. SharedI2c
+    I2c <|.. I2cdev
+    SharedI2c --> I2cdev : verrouille le temps d'une transaction
+    Pca9685 --> I2c : moteurs, servos
+    Ads7830 --> I2c : batterie, lumière
+```
+
 ---
 
 ## Patterns envisagés et écartés
@@ -435,5 +503,5 @@ sequenceDiagram
 | Typestate | Init du PCA9685 (`Pca9685<Unconfigured>` → `<Ready>`) ; `Rover<State>` | Le constructeur `Pca9685::init` configure la fréquence, l'état non configuré n'est donc pas représentable ; l'état du rover change à l'exécution. |
 | Null Object | Buzzer et LED absents | `Option<Box<dyn Buzzer>>` est explicite et idiomatique. |
 | Decorator | Empiler gouverneur de vitesse et rampe autour de `Drivetrain` | La sûreté doit voir l'état et le mode ; une fonction `SpeedGovernor::limit` appelée par la façade est plus simple à lire et à tester. |
-| Singleton / registre global | Accès au bus I²C | Interdit (`CLAUDE.md`) ; le bus est partagé par `embedded-hal-bus` et injecté. |
+| Singleton / registre global | Accès au bus I²C | Interdit (`CLAUDE.md`) ; le bus est partagé par `bus::SharedI2c` (§ 11) et injecté. |
 | Mediator / bus d'événements | Communication entre threads | Deux canaux bornés suffisent (`Command` entrant, `RoverEvent` sortant). |

@@ -20,7 +20,8 @@ de la batterie, la charge, le sol et l'usure. Le code Freenove manipule des duty
 - Les modes de conduite raisonnent en rapports ; leurs seuils et vitesses sont configurables.
 - **Vitesse nulle = frein** : une roue commandée à `Speed::ZERO` est freinée activement (les deux
   entrées du pont en H à 4095, comme Freenove). La roue libre n'est obtenue que par
-  `Drivetrain::coast` ou par la coupure d'urgence. Construction saturante :
+  `Drivetrain::coast` ou par la coupure d'urgence. Un `Speed` non nul dont le duty arrondi vaut 0
+  (`|ratio| < 1/8190`) freine aussi, comme une vitesse nulle. Construction saturante :
   `Speed::from_ratio_saturating` ; construction stricte : `TryFrom<f32>`.
 - Une compensation optionnelle de tension batterie (rapport nominal / tension mesurée, comme le
   fait Freenove pour la rotation) pourra être ajoutée dans le `SpeedGovernor`.

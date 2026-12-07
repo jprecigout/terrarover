@@ -1,0 +1,29 @@
+[package]
+name = "terrarover-hardware"
+description = "Linux hardware adapters of TerraRover: generic PCA9685/ADS7830 drivers, GPIO, SPI and camera adapters, HardwareBuilder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = ["linux"]
+# Linux back-ends (I²C/SPI character devices, GPIO uAPI v2, camera process,
+# HardwareBuilder). Without it, only the target-independent driver logic is
+# built, which is what the PC unit tests exercise.
+linux = ["dep:linux-embedded-hal", "dep:gpiocdev", "dep:rustix"]
+# Derives `Serialize`/`Deserialize` on the hardware configuration.
+serde = ["dep:serde", "terrarover-core/serde"]
+
+[dependencies]
+terrarover-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+embedded-hal.workspace = true
+serde = { workspace = true, optional = true }
+linux-embedded-hal = { workspace = true, optional = true }
+gpiocdev = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+
+[dev-dependencies]
+embedded-hal-mock.workspace = true

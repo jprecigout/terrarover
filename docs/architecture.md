@@ -89,7 +89,7 @@ flowchart BT
 | Crate | Type | Responsabilité unique | Dépendances externes prévues |
 |---|---|---|---|
 | `terrarover-core` | lib | Règles métier : unités, ports, commandes, machine d'états, modes de conduite, sûreté logique, événements. Aucune E/S. | `thiserror`, `tracing` (façade seule) ; `serde` derrière la feature `serde` |
-| `terrarover-hardware` | lib | Adaptateurs Linux des ports : pilotes de puces génériques sur `embedded-hal` (PCA9685, ADS7830), GPIO (HC-SR04, IR, buzzer), SPI (WS2812), caméra (`rpicam-vid`), arrêt d'urgence, `HardwareBuilder`. | `embedded-hal` 1.x, `embedded-hal-bus`, `linux-embedded-hal`, `gpiocdev`, `rustix` (signaux au processus caméra, sans `unsafe`), `thiserror`, `tracing`, `serde` ; dev : `embedded-hal-mock` |
+| `terrarover-hardware` | lib | Adaptateurs Linux des ports : pilotes de puces génériques sur `embedded-hal` (PCA9685, ADS7830), GPIO (HC-SR04, IR, buzzer), SPI (WS2812), caméra (`rpicam-vid`), arrêt d'urgence, `HardwareBuilder`. | `embedded-hal` 1.0, `linux-embedded-hal` 0.5 (I²C, SPI), `gpiocdev` 0.8, `rustix` 1.1 (signaux au processus caméra, sans `unsafe`), `thiserror`, `tracing` ; `serde` derrière la feature du même nom ; dev : `embedded-hal-mock` 0.11. Pas d'`embedded-hal-bus` : voir § 3.1 |
 | `terrarover-sim` | lib | Équivalents simulés de chaque port, horloge manuelle, monde 2D (`SimWorld`) avec obstacles et ligne, injection de pannes. | `thiserror` |
 | `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent`. | `thiserror`, `tracing` |
 | `terrarover` | bin | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml`, `tracing-subscriber`, `signal-hook`, `lexopt` |
@@ -102,8 +102,12 @@ Justification détaillée et alternatives : ADR 0002. Points saillants :
   `dev-dependency`. Les tests unitaires internes (`#[cfg(test)]`) n'utilisent **pas**
   `terrarover-sim` (le cycle de dev-dependency produirait deux versions incompatibles du cœur) :
   ils utilisent de petits faux locaux.
-- `terrarover-hardware` compile sur PC (x86_64 Linux) : les pilotes de puces sont testés avec
-  `embedded-hal-mock` sans Raspberry Pi.
+- `terrarover-hardware` compile sur PC (x86_64 Linux) : les pilotes de puces et la logique des
+  adaptateurs sont testés avec `embedded-hal-mock` (ou un faux local) sans Raspberry Pi. Tout ce
+  qui touche Linux (`linux-embedded-hal`, `gpiocdev`, `rustix`, processus `rpicam-vid`, modules
+  `gpio` et `builder`) est derrière la feature `linux`, active par défaut ; sans elle
+  (`--no-default-features`), le crate compile sur toute plateforme et ses tests unitaires
+  passent ; avec elle sur une cible non Linux, `compile_error!` l'explique.
 - `#![forbid(unsafe_code)]` dans tous les crates ; aucune des dépendances retenues n'impose de
   `unsafe` dans notre code.
 
@@ -128,9 +132,10 @@ terrarover/
 │   │   │        modes/{mod.rs, manual.rs, obstacle.rs, line.rs, light.rs}}
 │   │   └── tests/          # scénarios avec terrarover-sim
 │   ├── terrarover-hardware/
-│   │   └── src/{lib.rs, chips/{pca9685.rs, ads7830.rs}, drivetrain.rs, servo.rs,
-│   │            analog.rs, ultrasonic.rs, line.rs, buzzer.rs, leds.rs, camera.rs,
-│   │            emergency.rs, config.rs, builder.rs}
+│   │   ├── src/{lib.rs, error.rs, bus.rs, chips/{mod.rs, pca9685.rs, ads7830.rs},
+│   │   │        drivetrain.rs, servo.rs, analog.rs, ultrasonic.rs, line.rs, buzzer.rs,
+│   │   │        leds.rs, camera.rs, emergency.rs, config.rs, gpio.rs, builder.rs}
+│   │   └── tests/safety_chain.rs
 │   ├── terrarover-sim/
 │   │   └── src/{lib.rs, clock.rs, actuators.rs, sensors.rs, world.rs, fault.rs, camera.rs,
 │   │            observer.rs}
@@ -141,10 +146,38 @@ terrarover/
 └── docs/
 ```
 
-**État d'avancement** : le workspace ne contient pour l'instant que `terrarover-core` et
-`terrarover-sim` (membres déclarés dans le `Cargo.toml` racine) ; `terrarover-hardware`,
-`terrarover-remote` et le binaire `terrarover` seront ajoutés aux étapes suivantes. Le profil
-`release` (ADR 0006, dont `panic = "unwind"`) est déjà en place.
+**État d'avancement** : le workspace contient `terrarover-core`, `terrarover-hardware` et
+`terrarover-sim` (membres déclarés dans le `Cargo.toml` racine) ; `terrarover-remote` et le
+binaire `terrarover` seront ajoutés aux étapes suivantes. Le profil `release` (ADR 0006, dont
+`panic = "unwind"`) est déjà en place.
+
+### 3.1 Écarts d'implémentation de `terrarover-hardware` (validés)
+
+Écarts entre la conception initiale (ADR 0004, 0005, § 4, § 12) et le code, validés par les
+revues `rust-senior-developer` et `software-architect` du 2026-12-07 (l'ADR 0004 a été réécrit en
+conséquence) :
+
+| # | Conception | Implémentation | Raison |
+|---|---|---|---|
+| 1 | Bus partagé par `embedded_hal_bus::i2c::ArcMutexDevice` (ADR 0004) | `terrarover_hardware::bus::SharedI2c` (`Arc<Mutex<_>>` implémentant `I2c`, pattern Proxy) ; `embedded-hal-bus` n'est plus une dépendance | `embedded-hal-bus` 0.3.0, dernière version, n'a pas d'`ArcMutexDevice` pour l'I²C (seulement des périphériques empruntés et un `RcDevice` non `Send`) |
+| 2 | `pwm-pca9685` évalué en premier | Pilote maison `chips::pca9685` | Le crate gère embedded-hal 1.x, mais il faut maîtriser les octets (écriture contiguë des seuls canaux moteurs modifiés, second handle sans reconfiguration pour l'arrêt d'urgence) et les tester octet par octet |
+| 3 | Init Freenove : `MODE1 = 0x00`, prescaler | `Pca9685::init` : `ALL_LED_OFF_H = 0x10` d'abord, puis sommeil, prescaler 121, réveil avec auto-incrément (`MODE1 = 0x20`), 500 µs, `RESTART` | Le PCA9685 garde les sorties d'une exécution précédente : rien ne doit bouger pendant la reconfiguration ; l'auto-incrément est requis par l'écriture multi-canaux. `ALLCALL` reste désactivé comme chez Freenove |
+| 4 | Formule d'angle Freenove tronquée (`int()`) | Impulsion arrondie au µs (`ServoCalibration::pulse_for`) | Écart < 1 µs, inférieur à un pas PWM (4,9 µs) |
+| 5 | Vitesse nulle = frein | Un `Speed` non nul dont le duty arrondi vaut 0 freine aussi | « Puissance nulle = frein » appliqué au registre réel |
+| 6 | `PixelFormat::Yuv420` prévu (vision future) | `rpicam_args` le refuse (`PortError::InvalidData`) | Le pas de ligne (stride) de la sortie brute de `rpicam-vid` reste à vérifier sur cible |
+| 7 | `board.pcb_version` obligatoire | `HardwareConfig` n'a pas de `Default` ; `HardwareConfig::freenove(pcb_version)` ; en TOML seul `board.pcb_version` est obligatoire | Version non détectable par logiciel (`materiel.md` § 5) |
+| 8 | Anti-rebond IR non précisé | Vote majoritaire sur un nombre impair d'échantillons par lecture (`line.samples`, 3) ; entrées en tirage vers le bas comme `gpiozero` | Pas de thread de fond ; rejette un parasite isolé |
+| 9 | Timeout ultrason dérivé de la portée | Deux attentes : début d'écho ≤ `echo_start_timeout` (5 ms, **à mesurer**), puis fin d'écho ≤ timeout de portée (17,5 ms) | Distinguer « pas d'écho » et « écho trop long » ; budget borné |
+| 10 | Présence de `rpicam-vid` vérifiée au démarrage | Vérifiée à `Camera::start` (erreur `Communication` si l'exécutable manque), pas au `build` | La caméra est démarrée par le binaire, après construction |
+| 11 | `rpicam-vid` MJPEG sur stdout | Arguments : `--nopreview --timeout 0 --codec mjpeg --flush …` ; stderr ignoré | `--flush` réduit la latence du tube ; un stderr non lu finirait par bloquer le processus |
+| 12 | — | Chaque conversion ADS7830 est une seule transaction I²C (écriture de la commande, start répété, lecture), comme `read_byte_data` SMBus chez Freenove | Aucune transaction d'un autre adaptateur ne peut s'intercaler entre la commande et son résultat sur le bus partagé |
+| 13 | — | `PcaServo` n'a **pas** de `Drop` qui relâche le servo | Une tête qui garde sa position est sans danger ; relâchée, elle retomberait sous son poids. `Rover::shutdown` centre puis relâche la tête ; l'arrêt d'urgence coupe toutes les sorties |
+| 14 | — | Attentes de fronts de l'ultrason bornées par une échéance unique ; purge des fronts en attente limitée à 64 | Une ligne d'écho bruitée ne peut pas bloquer le cycle de contrôle au-delà du timeout |
+
+Compilation croisée : `cargo check --target aarch64-unknown-linux-gnu` n'a pas pu être exécuté
+dans l'environnement de développement (téléchargement de la bibliothèque standard de la cible
+refusé par le proxy réseau) ; à faire avec `cross` (ADR 0006). Aucune dépendance de
+`terrarover-hardware` n'a de code C à compiler (crates `libc`, `nix`, `rustix` purement Rust).
 
 ## 4. Responsabilités des composants
 
@@ -164,15 +197,18 @@ terrarover/
 | `Pca9685` | `hardware::chips::pca9685` | Pilote de puce générique `embedded_hal::i2c::I2c` : init 50 Hz, écriture d'un canal, coupure globale. |
 | `Ads7830` | `hardware::chips::ads7830` | Pilote de puce générique : lecture d'une voie (8 bits) avec relecture bornée. |
 | `PcaDrivetrain` | `hardware::drivetrain` | `Drivetrain` sur PCA9685 (table des canaux, `Speed` → duty ±4095, vitesse nulle = frein, cache des dernières valeurs, invalidé après un déclenchement du `TripFlag` ou une écriture en échec). Relit le `TripFlag` avant chaque écriture et refuse d'écrire s'il est levé. Coupe les moteurs au `Drop`. |
-| `PcaServo` | `hardware::servo` | `Servo` sur un canal PCA9685 avec calibrage (centre, sens, bornes). Relit le `TripFlag` avant chaque écriture. |
+| `PcaServo` | `hardware::servo` | `Servo` sur un canal PCA9685 avec calibrage (centre, sens, bornes). Relit le `TripFlag` avant chaque écriture. Pas de relâchement au `Drop` (la tête garderait sinon mal sa position et retomberait, § 3.1, écart 13). |
 | `AdcBattery`, `AdcLightSensor` | `hardware::analog` | `BatteryMonitor` et `LightSensor` sur ADS7830 selon la version du PCB. |
-| `HcSr04` | `hardware::ultrasonic` | `DistanceSensor` : impulsion trigger, horodatage noyau des fronts echo (`gpiocdev`), timeout. |
-| `IrLineSensor` | `hardware::line` | `LineSensor` : 3 entrées, polarité configurable, anti-rebond. |
+| `HcSr04` | `hardware::ultrasonic` | `DistanceSensor` : impulsion trigger, horodatage noyau des fronts echo (`gpiocdev`), timeout dérivé de la portée, intervalle minimal de 60 ms entre deux déclenchements (dernier résultat rendu entre-temps). |
+| `IrLineSensor` | `hardware::line` | `LineSensor` : 3 entrées, polarité configurable, anti-rebond par vote majoritaire. |
 | `GpioBuzzer` | `hardware::buzzer` | `Buzzer` sur GPIO17. |
 | `SpiWs2812` | `hardware::leds` | `LedStrip` : encodage des bits WS2812 sur SPI, ordre GRB. |
 | `RpicamCamera` | `hardware::camera` | `Camera` : processus enfant `rpicam-vid`, découpage MJPEG, dernière image seulement. Arrêt propre (`stop` et `Drop`) : SIGTERM via `rustix`, délai court, puis `kill` + `wait`. |
 | `PcaEmergencyStop` | `hardware::emergency` | `EmergencyStop` : descripteur I²C **dédié**, écrit `ALL_LED_OFF_H` (toutes sorties coupées). |
-| `HardwareBuilder` | `hardware::builder` | Construit et câble tous les adaptateurs depuis `HardwareConfig` (bus partagé, version du PCB, `TripFlag` transmis aux adaptateurs PCA9685) ; rend `RoverPorts`, `IndicatorPorts` et la caméra séparément. |
+| `SharedI2c` | `hardware::bus` | Mandataire `Arc<Mutex<_>>` implémentant `embedded_hal::i2c::I2c` : un bus, plusieurs adaptateurs, une transaction à la fois (§ 3.1, écart 1). |
+| `CdevInput`, `CdevOutput`, `CdevEchoPins` | `hardware::gpio` (feature `linux`) | Lignes `gpiocdev` exposées par les traits `embedded-hal` (IR, buzzer) ou `ultrasonic::EchoPins` (HC-SR04, fronts horodatés) ; refus explicite d'une ligne déjà utilisée (console série sur GPIO14/15). |
+| `HardwareConfig` | `hardware::config` | Brochage, adresses et calibrages ; valeurs Freenove par défaut, `pcb_version` obligatoire ; `validate()` (doublons de canaux et de lignes, lignes réservées I²C/SPI, LED seulement avec la carte de connexion v2). |
+| `HardwareBuilder` | `hardware::builder` (feature `linux`) | Construit et câble tous les adaptateurs depuis `HardwareConfig` (bus partagé, version du PCB, `TripFlag` transmis aux adaptateurs PCA9685) ; rend `HardwarePorts { rover: RoverPorts, indicators: IndicatorPorts, camera: Option<Arc<dyn Camera>> }`. |
 | Adaptateurs simulés | `terrarover-sim` | Un équivalent par port, enregistrant les ordres reçus et rejouant des mesures. |
 | `SimWorld` / `SimWorldBuilder` | `sim::world` | Monde 2D (pose du rover, obstacles, ligne) alimentant les capteurs simulés à partir des ordres moteurs. |
 | `ManualClock` | `sim::clock` | Horloge avancée à la main par les tests (déterminisme). |
@@ -444,9 +480,11 @@ pub struct Rgb {
 }
 ```
 
-Le rapport cyclique PCA9685 (`Duty`, ±4095), le numéro de canal (`PwmChannel`, 0–15) et la
-largeur d'impulsion (`PulseWidth`, µs) sont des newtypes **de `terrarover-hardware`** : ce sont
-des détails matériels qui ne doivent pas fuir dans le cœur.
+Le rapport cyclique PCA9685 (`Duty`, ±4095, `hardware::drivetrain`), le numéro de canal
+(`PwmChannel`, 0–15), la durée haute (`Ticks`, 0–4095), la largeur d'impulsion (`PulseWidth`,
+µs), la voie ADC (`AdcChannel`), l'adresse I²C (`I2cAddress`) et la fréquence PWM
+(`PwmFrequency`) (`hardware::chips`) sont des newtypes **de `terrarover-hardware`** : ce sont des
+détails matériels qui ne doivent pas fuir dans le cœur.
 
 ### 5.4 Erreur des ports (`terrarover_core::ports`)
 
@@ -1630,6 +1668,23 @@ primitive nue ». `RoverConfig::validate`
 vérifie la cohérence (période non nulle, `critical < warning`, limites de tête contenant le
 centre, distances d'évitement ordonnées).
 
+Correspondance avec `HardwareConfig` (`hardware::config`, `serde` derrière la feature du même
+nom ; valeurs Freenove par défaut, seul `board.pcb_version` est obligatoire) : sections `board`
+(`pcb_version`, `connect_version`, `i2c_bus`, `gpio_chip`, `spi_device`), `pwm` (`address`,
+`frequency`), `motors` (`front_left` … `rear_right`, chacun `{ forward, backward }`),
+`servos.pan` / `servos.tilt` (`channel`, `center_pulse`, `inverted`, `min_angle`, `max_angle`,
+`min_pulse`, `max_pulse`, `microseconds_per_degree` ; section complète ou absente), `analog`
+(`address`, `left_light`, `right_light`, `battery`, `max_read_attempts`), `ultrasonic`
+(`trigger_line`, `echo_line`, `timing` : `max_range`, `min_interval`, `trigger_pulse`,
+`echo_start_timeout`, `speed_of_sound_mm_per_s`), `line` (`lines`, `active_low`, `samples`),
+`buzzer` (`enabled`, `line`, `active_high`), `leds` (`enabled`, `count`, `order`,
+`spi_speed_hz`) et `camera` (`enabled`, `program`, `width`, `height`, `frames_per_second`,
+`horizontal_flip`, `vertical_flip`, `stop_grace`, `restart_backoff_initial`,
+`restart_backoff_max`, `max_frame_bytes`). Les clés de l'exemple TOML ci-dessus (suffixes
+`_us`, `_deg`, `_mm`, `_ms`, couples `[avant, arrière]`, `pcb_version = 1`) ne sont pas la
+sérialisation directe de ces structures : **à aligner à l'étape du binaire, sans couche de
+traduction** (l'exemple ci-dessus sera réécrit selon les noms des champs `serde`).
+
 Différence Pi 3 / Zero 2 W : aucune dans le code ; seules la résolution/fps caméra et
 éventuellement `period_ms` peuvent être ajustées par fichier (`config/zero2w.toml`).
 
@@ -1644,7 +1699,7 @@ l'augmenter et s'appuyer sur la perte de lien. Un client maison enverra ses ordr
 | Unitaire, cœur | `#[cfg(test)]` dans chaque module de `terrarover-core` | faux locaux, `Timestamp` construits |
 | Transitions d'états | `core::state` | table exhaustive état × déclencheur |
 | Scénarios | `crates/terrarover-core/tests/` | `terrarover-sim` : `ManualClock`, `SimWorld`, `FaultInjector` (ex. « obstacle à 25 cm → contournement », « bus I²C en panne → Halted(Fault) + cut_all », « WatchdogTripped → Halted(LoopStalled) sans écriture, puis Resume → TripFlag abaissé ») |
-| Pilotes de puces | `terrarover-hardware` `#[cfg(test)]` | `embedded-hal-mock` (transactions I²C attendues octet par octet) |
+| Pilotes de puces et adaptateurs | `terrarover-hardware` `#[cfg(test)]`, `tests/safety_chain.rs` | `embedded-hal-mock` (transactions I²C/SPI/GPIO attendues octet par octet), faux `EchoPins` et horloge locale ; processus `rpicam-vid` simulé par des scripts `sh` (arrêt SIGTERM, SIGKILL après délai, redémarrage) |
 | Protocole | `terrarover-remote` | analyse/encodage de lignes `CMD_*` sans réseau |
 | Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
 
