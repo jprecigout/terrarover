@@ -32,6 +32,15 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 # Only what NNpsk0_25519_ChaChaPoly_BLAKE2s needs (smaller WebAssembly).
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
+# HTTPS and WebSocket server of the browser client (ADR 0015 § 2, § 9).
+# Only `terrarover-remote` uses them. `ring` rather than `aws-lc-rs`: builds
+# with `cross` for aarch64 without CMake (ADR 0006).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+httparse = "1"
+# Tests only: self-signed certificate generated on the fly.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 base64 = "0.22"
 # Hardware access (ADR 0004, ADR 0005). Only `terrarover-hardware` uses them.
 embedded-hal = "1.0.0"
