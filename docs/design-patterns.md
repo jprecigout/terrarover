@@ -65,8 +65,8 @@ flowchart LR
     `FreenoveRemoteServer` (`freenove/command_server.rs`, adaptateur **entrant** : produit des
     `Command`, et sortant : consomme des `RoverEvent`) et `VideoServer`
     (`freenove/video_server.rs`, adapte le port `Camera` au flux vidéo Freenove) ne font que les
-    E/S. Les conversions d'unités (duty ±4095 → `Speed`, angle 0–180 → `Angle` centré) sont
-    faites là et seulement là ([protocole-freenove.md](protocole-freenove.md)).
+    E/S. Les conversions d'unités (duty ±4095 → `Speed`, angle 0–180 → `Angle` centré, ordre
+    mecanum → roues classiques par moyenne par côté) sont faites là et seulement là ([protocole-freenove.md](protocole-freenove.md)).
 - **Pourquoi** : les interfaces natives (registres PCA9685, fronts GPIO, octets ADS7830, texte
   Freenove) n'ont rien à voir avec le vocabulaire du domaine (`WheelSpeeds`, `Distance`,
   `Command`). L'adaptateur concentre la conversion d'unités et le calibrage.

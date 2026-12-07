@@ -31,6 +31,13 @@ début permet d'essayer le rover sans écrire d'application.
     déconnexion ; messages inconnus ou invalides journalisés et ignorés ;
     *amendé par ADR 0014* (keepalive TCP, `idle_timeout`, réessai de `LinkLost` et `Stop`) ;
   - `video_server` : diffusion de `Camera::latest_frame()`.
+- Ordres des roues mecanum du client (`CMD_M_MOTOR`, `CMD_CAR_ROTATE` sans rotation continue) :
+  **convertis en conduite classique** dans l'adaptateur (mélange Freenove, saturation par roue,
+  moyenne avant/arrière par côté) ; ce qu'un châssis classique ne peut pas réaliser (translation
+  latérale pure, rotation continue) donne `Command::Stop`. Le cœur ne connaît pas le mecanum.
+  Alternatives écartées : tout traduire en `Stop` (le client, qui démarre en mode mecanum, ne
+  pilotait rien), imposer de basculer le client en roues classiques. Décision de l'utilisateur,
+  2026-12-07 ; détail dans `protocole-freenove.md` § 2.2.
 - Écoute sur le réseau local uniquement (adresse configurable) ; l'absence d'authentification
   est documentée comme limite.
 - Un protocole maison (heartbeat, acquittements, versionnement) sera un **second adaptateur**,
@@ -55,10 +62,13 @@ début permet d'essayer le rover sans écrire d'application.
   (`Client/Main.py`, [protocole-freenove.md](../protocole-freenove.md) § 6) : un seul
   `CMD_MOTOR` à l'appui d'une touche, aucune répétition pendant l'appui, `CMD_MOTOR#0#0#0#0`
   au relâchement, `CMD_POWER` toutes les 60 s. Conséquences tirées par l'ADR 0014 : pas de
-  timeout de lecture court, keepalive TCP et `idle_timeout` de 75 s ; avec `command_timeout` à
-  500 ms, une touche maintenue arrête le rover au bout de 0,5 s (valeur par défaut à trancher
-  par l'utilisateur).
-- ⚠️ Le client PC démarre en mode roues mecanum (`CMD_M_MOTOR`, traduit en `Stop`) : il faut le
-  basculer en roues classiques pour piloter le rover (protocole-freenove.md § 6).
+  timeout de lecture court, keepalive TCP et `idle_timeout` de 75 s ; `command_timeout` vaut
+  5 s par défaut (décision de l'utilisateur, 2026-12-07) : une touche maintenue roule au plus
+  5 s.
+- ✅ Le client PC démarre en mode roues mecanum : `CMD_M_MOTOR` est converti en conduite
+  classique (mélange Freenove puis moyenne par côté ; translation latérale → `Stop`), le client
+  n'a pas besoin d'être basculé en roues classiques ; `CMD_CAR_ROTATE` (rotation continue)
+  reste traduit en `Stop` (décision de l'utilisateur, 2026-12-07,
+  [protocole-freenove.md](../protocole-freenove.md) § 2.2).
 - ✅ La liste des commandes `CMD_*`, leurs paramètres et les écarts avec le serveur Python sont
   relevés dans [protocole-freenove.md](../protocole-freenove.md).

@@ -82,4 +82,5 @@ roue libre) sont deux actions distinctes : la coupure d'urgence coupe aussi les 
   moment de la coupure pourrait réalimenter les moteurs. Parade retenue (ADR 0011) : relecture du
   `TripFlag` par les adaptateurs PCA9685 avant chaque écriture **et** coupure répétée par le
   superviseur tant que le drapeau est levé (exposition bornée à une période superviseur).
-- ⚠️ Le réglage des délais (500 ms, 2 s, 250 ms) est à valider sur le rover réel.
+- ⚠️ Le réglage des délais (`command_timeout` 5 s depuis la décision de l'utilisateur
+  consignée dans l'ADR 0014, `link_timeout` 2 s, watchdog 250 ms) est à valider sur le rover réel.

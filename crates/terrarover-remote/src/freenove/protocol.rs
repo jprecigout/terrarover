@@ -8,6 +8,7 @@
 //! | Freenove value | Domain value |
 //! |---|---|
 //! | motor duty `-4095..=4095` | [`Speed`] = duty / 4095 |
+//! | mecanum order `angle#speed#angle#speed` | Freenove mecanum mix, then per-side mean |
 //! | servo angle `0..=180` (90 = mounting center) | [`Angle`] = angle − 90 degrees |
 //! | mode `0..=3` or `one`/`two`/`three`/`four` | [`Command::Stop`] or [`ModeKind`] |
 //! | buzzer `0`/`1` | [`Command::SetBuzzer`] |
@@ -52,9 +53,11 @@ const MAX_ECHOED_CHARS: usize = 32;
 pub mod names {
     /// Per-wheel duties: `CMD_MOTOR#fl#rl#fr#rr`.
     pub const MOTOR: &str = "CMD_MOTOR";
-    /// Mecanum translation (not supported, handled as a stop).
+    /// Mecanum order `CMD_M_MOTOR#angle1#speed1#angle2#speed2`, converted
+    /// to classic skid-steer driving.
     pub const MECANUM_MOTOR: &str = "CMD_M_MOTOR";
-    /// Mecanum rotation mode (not supported, handled as a stop).
+    /// Mecanum rotation mode, same fields as [`MECANUM_MOTOR`]: a stop while
+    /// `speed2 != 0` (continuous rotation), a mecanum order otherwise.
     pub const CAR_ROTATE: &str = "CMD_CAR_ROTATE";
     /// LED colour: `CMD_LED#mask#r#g#b`.
     pub const LED: &str = "CMD_LED";
@@ -195,8 +198,8 @@ pub fn parse_message(line: &str) -> Result<Option<Message>, ProtocolError> {
     };
     match name {
         names::MOTOR => parse_motor(args.named(names::MOTOR)),
-        names::MECANUM_MOTOR => Ok(Some(Message::Command(Command::Stop))),
-        names::CAR_ROTATE => Ok(Some(Message::Command(Command::Stop))),
+        names::MECANUM_MOTOR => parse_mecanum_motor(args.named(names::MECANUM_MOTOR)),
+        names::CAR_ROTATE => parse_car_rotate(args.named(names::CAR_ROTATE)),
         names::SERVO => parse_servo(args.named(names::SERVO)),
         names::MODE => parse_mode(args.named(names::MODE)),
         names::BUZZER => {
@@ -558,6 +561,163 @@ fn duty_to_speed(duty: i64) -> Speed {
     Speed::from_ratio_saturating(duty as f32 / MAX_DUTY as f32)
 }
 
+/// Largest angle of a mecanum order, in degrees. The client sends
+/// −135..=180; the reference server accepts any angle (its trigonometry is
+/// periodic), so ±180° covers every direction without ambiguity.
+pub const MAX_MECANUM_DEGREES: i64 = 180;
+
+/// One mecanum order as sent by the client: two "sticks", each a direction
+/// and a magnitude.
+///
+/// Field meaning, verified in the Freenove sources (`Server/main.py`,
+/// `CMD_M_MOTOR` branch, and `Client/Main.py`): the left stick (`angle1`,
+/// `speed1`) is a translation, `angle1` in degrees measured from straight
+/// ahead, positive to the left (0 = forward, 90 = left, 180 = backward); the
+/// right stick only contributes its sideways component, a rotation
+/// (`angle2 = 90` = counter-clockwise, `-90` = clockwise).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MecanumOrder {
+    left_angle: i64,
+    left_speed: i64,
+    right_angle: i64,
+    right_speed: i64,
+}
+
+impl MecanumOrder {
+    /// Reads and range-checks the four fields; speeds are magnitudes in
+    /// Freenove duty units (`0..=4095`), the direction coming from the angle.
+    fn parse(args: &Args<'_>) -> Result<Self, ProtocolError> {
+        let angle =
+            |index, field| args.ranged(index, field, -MAX_MECANUM_DEGREES, MAX_MECANUM_DEGREES);
+        let speed = |index, field| args.ranged(index, field, 0, MAX_DUTY);
+        Ok(Self {
+            left_angle: angle(0, "left_angle")?,
+            left_speed: speed(1, "left_speed")?,
+            right_angle: angle(2, "right_angle")?,
+            right_speed: speed(3, "right_speed")?,
+        })
+    }
+
+    /// Converts the order to classic (non-mecanum) four-wheel driving.
+    ///
+    /// The kit has ordinary wheels, which cannot slide sideways. Rather than
+    /// inventing a new mapping, the wheel duties are first computed exactly
+    /// as the Freenove server would for mecanum wheels (so every key keeps
+    /// the meaning the client gives it), then each side is driven at the
+    /// mean of its front and rear duties. On a skid-steer chassis both wheels
+    /// of a side are mechanically coupled through the ground, so the mean is
+    /// the only part of the mecanum command that such a side can realise:
+    ///
+    /// - forward, backward and in-place turns set equal duties on each side:
+    ///   reproduced exactly;
+    /// - a pure lateral translation sets opposite duties on the two wheels
+    ///   of a side: the mean is 0, so the rover stops instead of fighting
+    ///   its own wheels;
+    /// - a diagonal drives one wheel per side: the mean is a reduced forward
+    ///   or backward drive (1500 at 45° gives 1060 per side, i.e. ≈ 26 %).
+    ///
+    /// When both sides end at 0 the result is [`Command::Stop`], like an
+    /// all-zero `CMD_MOTOR`.
+    fn to_classic_command(self) -> Command {
+        let [front_left, rear_left, front_right, rear_right] = freenove_mecanum_duties(
+            self.left_angle,
+            self.left_speed,
+            self.right_angle,
+            self.right_speed,
+        )
+        // `Ordinary_Car.duty_range` saturates each wheel to ±4095 before
+        // driving it: saturating before averaging keeps the speeds a
+        // mecanum car would really reach (a full-power diagonal gives
+        // (0, 4095) on a side, hence half power, not 5790 / 2).
+        .map(|duty| duty.clamp(-MAX_DUTY, MAX_DUTY));
+        if front_left + rear_left == 0 && front_right + rear_right == 0 {
+            return Command::Stop;
+        }
+        Command::Drive(DriveCommand::Wheels(WheelSpeeds::sides(
+            mean_duty_to_speed(front_left, rear_left),
+            mean_duty_to_speed(front_right, rear_right),
+        )))
+    }
+}
+
+/// Wheel duties of the Freenove mecanum mix, before saturation, in the
+/// order front-left, rear-left, front-right, rear-right (`set_motor_model`).
+///
+/// Mirrors the `CMD_M_MOTOR` branch of `Server/main.py` expression by
+/// expression, including Python's `int()` that truncates toward zero
+/// (`as i64` does the same), so that the duties are bit-identical to those
+/// of the reference server. `LX`/`LY` are the sideways (positive = right) and
+/// forward components of the left stick, `RX` the rotation of the right stick
+/// (its forward component `RY` is computed but unused by Freenove).
+fn freenove_mecanum_duties(
+    left_angle: i64,
+    left_speed: i64,
+    right_angle: i64,
+    right_speed: i64,
+) -> [i64; 4] {
+    // `i64 -> f64` is exact: every input is bounded by the parser
+    // (|x| <= 4095). `f64 -> i64` deliberately truncates toward zero like
+    // Python's `int()`; |result| <= 4095, far from the `i64` limits.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    let component = |speed: i64, angle: i64, trig: fn(f64) -> f64| -> i64 {
+        (speed as f64 * trig((angle as f64).to_radians())) as i64
+    };
+    let lx = -component(left_speed, left_angle, f64::sin);
+    let ly = component(left_speed, left_angle, f64::cos);
+    let rx = component(right_speed, right_angle, f64::sin);
+    let front_right = ly - lx + rx;
+    let front_left = ly + lx - rx;
+    let rear_left = ly - lx - rx;
+    let rear_right = ly + lx + rx;
+    [front_left, rear_left, front_right, rear_right]
+}
+
+/// Speed of the mean of two duties already within `±MAX_DUTY`.
+fn mean_duty_to_speed(front: i64, rear: i64) -> Speed {
+    // Exact in `f32`: |front + rear| ≤ 8190 < 2^24; dividing by twice the
+    // full scale avoids an integer division that would drop half a unit.
+    #[allow(clippy::cast_precision_loss)]
+    Speed::from_ratio_saturating((front + rear) as f32 / (2 * MAX_DUTY) as f32)
+}
+
+/// `CMD_M_MOTOR`: mecanum order converted to classic driving
+/// ([`MecanumOrder::to_classic_command`]).
+fn parse_mecanum_motor(args: Args<'_>) -> Result<Option<Message>, ProtocolError> {
+    let order = MecanumOrder::parse(&args)?;
+    Ok(Some(Message::Command(order.to_classic_command())))
+}
+
+/// `CMD_CAR_ROTATE`: the client's "Rotate-Off" mode.
+///
+/// In the reference server, `speed2 = 0` stops the rotation thread and
+/// applies the same mecanum mix as `CMD_M_MOTOR`: it is converted the same
+/// way. Any other value starts `Car.mode_rotate` in a background thread: the
+/// car spins at a fixed duty of 2000 while its translation direction is
+/// turned by 5° every few milliseconds (scaled by the battery voltage), so
+/// that it drifts in a fixed direction while spinning, until the next
+/// `speed2 = 0` order. This is **not** reproduced and gives
+/// [`Command::Stop`]:
+///
+/// - the drift needs sideways wheel motion, impossible with classic wheels;
+///   what remains per side (`VY ∓ 2000`, `VY` sweeping ±2000) is a pivot
+///   whose direction ignores the key pressed: forward, backward and every
+///   diagonal key would all make the rover spin counter-clockwise, an
+///   unexpected motion;
+/// - the motion is generated by the server alone, without operator input,
+///   which the command model of the core (one drive order per operator
+///   message, bounded by the command timeout) deliberately excludes.
+///
+/// `speed2` is read first and, when it is not 0, the other fields are not
+/// range-checked: the order means "stop" whatever they hold, and rejecting
+/// it would leave the previous drive running until the command timeout.
+fn parse_car_rotate(args: Args<'_>) -> Result<Option<Message>, ProtocolError> {
+    if args.number(3, "right_speed")? != 0 {
+        return Ok(Some(Message::Command(Command::Stop)));
+    }
+    let order = MecanumOrder::parse(&args)?;
+    Ok(Some(Message::Command(order.to_classic_command())))
+}
+
 fn parse_servo(args: Args<'_>) -> Result<Option<Message>, ProtocolError> {
     let axis = match args.ranged(0, "servo", 0, 7)? {
         0 => HeadAxis::Pan,
@@ -798,15 +958,156 @@ mod tests {
         assert_eq!(wheels("  CMD_MOTOR # 4095 #4095#4095#4095 \r\n"), [1.0; 4]);
     }
 
+    // ----- CMD_M_MOTOR / CMD_CAR_ROTATE -----
+
+    /// Same speed on both wheels of each side, from Freenove duties.
+    fn sides(left: i64, right: i64) -> [f32; 4] {
+        let (l, r) = (duty_to_speed(left).ratio(), duty_to_speed(right).ratio());
+        [l, l, r, r]
+    }
+
+    /// Lines sent by `Client/Main.py` in its default mode (`Wheel_Flag = 1`,
+    /// `Rotate_Flag = 1`), one per key, with the expected classic drive.
     #[test]
-    fn mecanum_commands_stop_the_rover() {
+    fn mecanum_keys_of_the_pc_client_become_classic_driving() {
+        let cases = [
+            // W, `on_btn_ForWard`: every Freenove wheel at +1500.
+            ("CMD_M_MOTOR#0#1500#0#0", sides(1500, 1500)),
+            // S, `on_btn_BackWard`: every wheel at −1500.
+            ("CMD_M_MOTOR#180#1500#0#0", sides(-1500, -1500)),
+            // Shift+A, `on_btn_Turn_Left`: Freenove (−1500, −1500, 1500, 1500).
+            ("CMD_M_MOTOR#0#0#90#1500", sides(-1500, 1500)),
+            // Shift+D, `on_btn_Turn_Right`: Freenove (1500, 1500, −1500, −1500).
+            ("CMD_M_MOTOR#0#0#-90#1500", sides(1500, -1500)),
+            // Q, `on_btn_Dialeft`: Freenove (0, 2120, 2120, 0) → reduced forward.
+            ("CMD_M_MOTOR#45#1500#0#0", sides(1060, 1060)),
+            // E, `on_btn_Diaright`: Freenove (2120, 0, 0, 2120).
+            ("CMD_M_MOTOR#-45#1500#0#0", sides(1060, 1060)),
+            // Z, `on_btn_Diad_left`: Freenove (−2120, 0, 0, −2120) → reduced backward.
+            ("CMD_M_MOTOR#135#1500#0#0", sides(-1060, -1060)),
+            // X, `on_btn_Diad_right`: Freenove (0, −2120, −2120, 0).
+            ("CMD_M_MOTOR#-135#1500#0#0", sides(-1060, -1060)),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(wheels(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn mecanum_lateral_translation_and_release_stop_the_rover() {
         for line in [
-            "CMD_M_MOTOR#0#1500#0#0",
+            // A, `on_btn_Moveleft`: Freenove (−1500, 1500, 1500, −1500), zero per side.
+            "CMD_M_MOTOR#90#1500#0#0",
+            // D, `on_btn_Moveright`: Freenove (1500, −1500, −1500, 1500).
+            "CMD_M_MOTOR#-90#1500#0#0",
+            // Key release, `on_btn_Stop` (`M_Stop`).
             "CMD_M_MOTOR#0#0#0#0",
-            "CMD_CAR_ROTATE#0#0#90#1500",
         ] {
             assert_eq!(parse_line(line), Ok(Some(Command::Stop)), "{line}");
         }
+    }
+
+    #[test]
+    fn mecanum_wheel_duties_are_saturated_like_freenove_before_averaging() {
+        // Freenove (0, 5790, 5790, 0) saturated to (0, 4095, 4095, 0) by
+        // `duty_range`: half power on each side, not 5790 / 2 = 2895.
+        assert_eq!(wheels("CMD_M_MOTOR#45#4095#0#0"), [0.5; 4]);
+        // Both sticks: Freenove (0, 0, 8190, 8190) → pivot on the left side.
+        assert_eq!(wheels("CMD_M_MOTOR#0#4095#90#4095"), sides(0, 4095));
+        // Values computed with the expressions of `Server/main.py` in
+        // Python: `int()` truncates toward zero, so 1000 × sin 30° =
+        // 499.99999999999994 gives LX = −499 (LY = 866, RX = −606).
+        assert_eq!(
+            freenove_mecanum_duties(30, 1000, -60, 700),
+            [973, 1971, 759, -239]
+        );
+        assert_eq!(freenove_mecanum_duties(45, 4095, 0, 0), [0, 5790, 5790, 0]);
+        // Exactly the per-side mean of the Freenove duties when none saturates.
+        assert_eq!(
+            wheels("CMD_M_MOTOR#30#1000#-60#700"),
+            sides((973 + 1971) / 2, (759 - 239) / 2)
+        );
+    }
+
+    #[test]
+    fn mecanum_values_out_of_range_are_rejected() {
+        assert_eq!(
+            error("CMD_M_MOTOR#181#1500#0#0"),
+            ProtocolError::OutOfRange {
+                command: "CMD_M_MOTOR",
+                field: "left_angle",
+                value: 181,
+                min: -180,
+                max: 180,
+            }
+        );
+        assert!(matches!(
+            error("CMD_M_MOTOR#0#4096#0#0"),
+            ProtocolError::OutOfRange {
+                field: "left_speed",
+                ..
+            }
+        ));
+        // The speed is a magnitude: the direction is given by the angle.
+        assert!(matches!(
+            error("CMD_M_MOTOR#0#-1500#0#0"),
+            ProtocolError::OutOfRange {
+                field: "left_speed",
+                ..
+            }
+        ));
+        assert!(matches!(
+            error("CMD_M_MOTOR#0#0#-181#0"),
+            ProtocolError::OutOfRange {
+                field: "right_angle",
+                ..
+            }
+        ));
+        assert!(matches!(
+            error("CMD_M_MOTOR#0#1500#0"),
+            ProtocolError::MissingField {
+                command: "CMD_M_MOTOR",
+                field: "right_speed",
+            }
+        ));
+        // With `speed2 = 0`, the mecanum fields are range-checked as usual.
+        assert!(matches!(
+            error("CMD_CAR_ROTATE#181#1500#0#0"),
+            ProtocolError::OutOfRange {
+                command: "CMD_CAR_ROTATE",
+                field: "left_angle",
+                ..
+            }
+        ));
+    }
+
+    /// Lines sent by `Client/Main.py` with `Rotate_Flag = 0` ("Rotate-Off").
+    #[test]
+    fn car_rotate_mode_stops_the_rover() {
+        for line in [
+            "CMD_CAR_ROTATE#0#0#0#1500",    // W
+            "CMD_CAR_ROTATE#0#0#180#1500",  // S
+            "CMD_CAR_ROTATE#0#0#90#1500",   // A
+            "CMD_CAR_ROTATE#0#0#-90#1500",  // D
+            "CMD_CAR_ROTATE#0#0#135#1500",  // Q, E and Z
+            "CMD_CAR_ROTATE#0#0#-135#1500", // X
+            "CMD_CAR_ROTATE#0#0#0#0",       // key release (`R_Stop`)
+            // Out-of-range fields still stop the rover when `speed2 != 0`:
+            // ignoring the line would keep the previous drive running.
+            "CMD_CAR_ROTATE#0#0#90#5000",
+            "CMD_CAR_ROTATE#0#0#270#-1500",
+            "CMD_CAR_ROTATE#999#99999#0#1500",
+        ] {
+            assert_eq!(parse_line(line), Ok(Some(Command::Stop)), "{line}");
+        }
+    }
+
+    #[test]
+    fn car_rotate_without_rotation_is_a_mecanum_order() {
+        // `speed2 = 0` takes the reference server's mecanum branch (never
+        // sent by the PC client, handled the same way for consistency).
+        assert_eq!(wheels("CMD_CAR_ROTATE#0#1500#0#0"), sides(1500, 1500));
+        assert_eq!(wheels("CMD_CAR_ROTATE#45#1500#90#0"), sides(1060, 1060));
     }
 
     // ----- CMD_SERVO -----

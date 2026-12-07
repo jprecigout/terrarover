@@ -59,11 +59,16 @@ Ce qui ne change pas :
 
 - la couche 2 de l'ADR 0007 reste « `LinkLost` → `brake()`, `Idle`, y compris en mode
   autonome » ; seule sa détection est précisée ici ;
-- `rover.safety.command_timeout` (couche 1) garde sa valeur par défaut de **500 ms**. Avec le
-  client Freenove, une touche maintenue arrête donc le rover au bout de 0,5 s : c'est sûr, mais
-  peu utilisable. `config/sim.toml` le porte à 5 s. **Le choix de la valeur par défaut pour le
-  rover réel est laissé à l'utilisateur** (garder 500 ms et accepter les arrêts pendant l'appui,
-  ou l'augmenter et accepter une course plus longue en cas de perte de lien non détectée).
+- la couche 1 (`rover.safety.command_timeout`) reste en place.
+
+Valeur par défaut de `rover.safety.command_timeout` — **décision de l'utilisateur
+(2026-12-07) : 5 s** pour le rover réel (auparavant 500 ms, laissée à trancher). Avec 500 ms,
+une touche maintenue du client Freenove arrêtait le rover au bout de 0,5 s : sûr, mais
+inutilisable. Avec 5 s, une touche maintenue roule au plus 5 s ; en contrepartie, la course
+sans opérateur joignable en mode manuel peut durer jusqu'à 5 s quand la perte de lien n'est
+pas détectée plus tôt (tableau de risque résiduel ci-dessous). `config/sim.toml` garde 5 s ;
+un client qui répète ses ordres (protocole maison, 10 Hz) peut revenir à un délai court par
+configuration.
 
 ## Alternatives considérées
 
@@ -87,12 +92,17 @@ Ce qui ne change pas :
 
   | Situation | Borne |
   |---|---|
-  | `Active(Manual)`, `command_timeout` = 500 ms | 0,5 s (couche 1), quelle que soit la détection |
-  | `Active(Manual)`, `command_timeout` = 5 s (`sim.toml`) | min(5 s, détection du lien) ≈ 5 s |
+  | `Active(Manual)`, déconnexion franche (FIN, RST, erreur d'E/S) | ≈ 0,1 s (couche 2) |
+  | `Active(Manual)`, `command_timeout` = 5 s (**défaut**), lien à demi ouvert, Linux | min(5 s, ≈ 5,1 s) = **5 s** (couche 1, à 0,1 s près de la couche 2) |
+  | `Active(Manual)`, `command_timeout` = 5 s (**défaut**), keepalive désactivé ou hors Linux | **5 s** (couche 1) |
+  | `Active(Manual)`, `command_timeout` réduit à 500 ms (configuration) | 0,5 s (couche 1), quelle que soit la détection |
   | Mode autonome, lien à demi ouvert, aucune donnée sortante en attente | ≈ 5,1 s (keepalive) |
   | Mode autonome, lien à demi ouvert, télémétrie en attente d'acquittement | ≈ 5,1 s (`TCP_USER_TIMEOUT`) |
-  | Keepalive désactivé (`keepalive_idle = "0s"`) ou hors Linux (simulation sur PC) | jusqu'à **75 s** (`idle_timeout`) |
-  | Keepalive désactivé **et** `idle_timeout = "0s"` | non borné par le lien : seuls l'obstacle (mode autonome), la batterie et un arrêt local arrêtent le rover |
+  | Mode autonome, keepalive désactivé (`keepalive_idle = "0s"`) ou hors Linux (simulation sur PC) | jusqu'à **75 s** (`idle_timeout`) |
+  | Mode autonome, keepalive désactivé **et** `idle_timeout = "0s"` | non borné par le lien : seuls l'obstacle, la batterie et un arrêt local arrêtent le rover |
+
+  Avec le défaut de 5 s, le mode manuel est donc toujours borné à 5 s, même sans keepalive :
+  la couche 1 ne dépend pas du lien.
 
   En mode autonome, le rover continue d'appliquer sa stratégie (évitement d'obstacles,
   suivi de ligne) : le risque est la perte de contrôle par l'opérateur, pas une course
@@ -103,5 +113,6 @@ Ce qui ne change pas :
   de 5 s (Wi-Fi très dégradé) : comportement voulu, le client doit se reconnecter.
 - ⚠️ Hors Linux, `TcpKeepalive` n'applique rien (`KeepaliveSupport::Unsupported`) : seuls
   les cas 1 et 3 s'appliquent.
-- ⚠️ `command_timeout` à 500 ms par défaut rend le client Freenove peu utilisable sur le rover
-  réel : **décision de l'utilisateur attendue** (voir Décision).
+- ⚠️ `command_timeout` à 5 s par défaut (décision de l'utilisateur) : en mode manuel, une
+  touche maintenue après une perte de lien non détectée peut faire rouler le rover jusqu'à 5 s
+  (distance parcourue à mesurer sur le rover réel : pas d'odométrie, ADR 0010).

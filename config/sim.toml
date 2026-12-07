@@ -6,8 +6,9 @@
 # (config/terrarover.example.toml) figurent ici.
 
 [rover.safety]
-# Le client Freenove n'envoie qu'un ordre par appui de touche : un délai plus
-# long permet de rouler en maintenant la touche (docs/protocole-freenove.md).
+# Identique à la valeur par défaut, gardé explicite : le client Freenove
+# n'envoie qu'un ordre par appui de touche, il faut un délai long pour rouler
+# en maintenant la touche (docs/protocole-freenove.md § 6).
 command_timeout = "5s"
 
 [remote]

@@ -22,11 +22,12 @@ period = "50ms"                                      # cycle de contrôle (20 Hz
 telemetry_period = "500ms"                           # intervalle minimal entre deux télémétries
 
 [rover.safety]
-command_timeout = "500ms"                            # Manual : arrêt sans Drive frais
-# Le client Freenove n'envoie qu'un ordre à l'appui d'une touche et un arrêt au
-# relâchement (docs/protocole-freenove.md) : avec 500 ms, une touche maintenue
-# s'arrête au bout de 0,5 s. Augmenter (ex. 5 s) pour ce client ; la perte de
-# lien TCP reste détectée.
+command_timeout = "5s"                               # Manual : arrêt sans Drive frais
+# 5 s (décision de l'utilisateur, ADR 0014) : le client Freenove n'envoie qu'un
+# ordre à l'appui d'une touche et un arrêt au relâchement
+# (docs/protocole-freenove.md) ; une touche maintenue roule donc 5 s au plus.
+# Le relâchement et la perte de lien TCP arrêtent toujours le rover. Un client
+# qui répète ses ordres (10 Hz) peut se contenter d'un délai court (ex. "500ms").
 link_timeout = "2s"                                  # si require_heartbeat
 require_heartbeat = false                            # le client Freenove n'a pas de heartbeat
 max_speed = 0.8                                      # puissance maximale par roue

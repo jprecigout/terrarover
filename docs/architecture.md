@@ -197,7 +197,7 @@ serveur Python).
 | 2 | `encode_event(&RoverEvent) -> Option<String>` | Conservée (tous les rapports) ; le serveur utilise `Session::encode_event`, qui n'envoie que les rapports demandés. Le résultat peut contenir plusieurs lignes | Le client demande explicitement la batterie et les capteurs |
 | 3 | `LinkLost` au timeout de lecture | Lecture avec délai court (période de contrôle) pour l'arrêt et la télémétrie ; `LinkLost` à la déconnexion, sur erreur d'E/S, quand le keepalive TCP déclare la connexion morte (`freenove::keepalive`, `TcpKeepalive`, `rustix::net`, Linux seulement : `SO_KEEPALIVE` avec `keepalive_idle` 2 s, `keepalive_interval` 1 s, `keepalive_count` 3, et `TCP_USER_TIMEOUT` égal au délai total, soit ≈ 5 s même avec de la télémétrie non acquittée) ou après `remote.idle_timeout` (75 s) de silence. **ADR 0014** | Le client Freenove reste muet pendant l'appui d'une touche et n'interroge la batterie que toutes les 60 s ; le keepalive détecte en quelques secondes une connexion à demi ouverte (client disparu sans FIN) |
 | 4 | — | `LinkLost` **et** `Stop` réessayés tant que la file est pleine (abandon seulement si la boucle de contrôle a disparu ou à l'arrêt) ; les autres commandes sont abandonnées si la file est pleine (ADR 0014) | Le client n'envoie ces ordres qu'une fois : les perdre laisserait rouler le rover |
-| 5 | Valeurs converties à la frontière | Valeurs hors plage **refusées** (pas de saturation) ; `CMD_MOTOR#0#0#0#0` → `Command::Stop` ; `CMD_M_MOTOR` / `CMD_CAR_ROTATE` (roues mecanum) → `Command::Stop` | Sûreté : un ordre mal formé ne fait pas bouger le rover, un ordre non compris l'arrête |
+| 5 | Valeurs converties à la frontière | Valeurs hors plage **refusées** (pas de saturation) ; `CMD_MOTOR#0#0#0#0` → `Command::Stop` ; `CMD_M_MOTOR` (roues mecanum) → mélange Freenove, saturation par roue, moyenne par côté → `DriveCommand::Wheels` (translation latérale pure et `M_Stop` → `Command::Stop`) ; `CMD_CAR_ROTATE` → idem si `vitesse2 = 0`, sinon `Command::Stop` ; ni `CMD_MOTOR` ni `CMD_M_MOTOR` ne reçoivent le facteur 0,8 du serveur Freenove, la vitesse est bornée par `max_speed` ([protocole-freenove.md](protocole-freenove.md) § 2.2, § 7) | Sûreté : un ordre mal formé ne fait pas bouger le rover, un ordre que des roues classiques ne peuvent pas réaliser l'arrête ; le client PC démarre en mode mecanum et pilote le rover sans réglage (décision de l'utilisateur, 2026-12-07) |
 | 6 | Un client à la fois | Connexion supplémentaire acceptée puis fermée aussitôt ; tampon de ligne borné (`LineBuffer`, 1024 octets) | Comportement Freenove ; mémoire bornée face à un client sans `\n` |
 | 7 | `video_server` diffuse `latest_frame()` | Démarre la caméra à la connexion du client vidéo et l'arrête à sa déconnexion (`VideoServerConfig::capture`) ; détection de déconnexion par lecture avec délai | Comme le serveur Python : `rpicam-vid` ne consomme du CPU que si quelqu'un regarde |
 | 8 | — | `ServerHandle` (RAII) : arrêt par drapeau relu au moins à chaque intervalle de scrutation, `join` borné par le délai d'écriture ; threads réseau à pile de 256 Kio | Aucun thread ne bloque l'arrêt indéfiniment (ADR 0003) |
@@ -1419,7 +1419,7 @@ Défense en profondeur, de la plus fine à la plus grossière (ADR 0007) :
 
 | Couche | Déclencheur | Action | Où |
 |---|---|---|---|
-| 1. Timeout de commande | `Active(Manual)` sans `Drive` depuis `command_timeout` (500 ms) | `brake()`, → `Idle` | `core::safety::Deadline` |
+| 1. Timeout de commande | `Active(Manual)` sans `Drive` depuis `command_timeout` (5 s par défaut, décision de l'utilisateur, ADR 0014) | `brake()`, → `Idle` | `core::safety::Deadline` |
 | 2. Perte de lien | `LinkLost` (déconnexion, erreur d'E/S, keepalive TCP et `TCP_USER_TIMEOUT` ≈ 5 s, silence > `remote.idle_timeout` 75 s ; réessayée si la file est pleine, ADR 0014) ou rien reçu depuis `link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
 | 3. Batterie critique | tension filtrée (médiane glissante) < seuil pendant `battery_grace` | `brake()`, → `Halted(BatteryCritical)` | `core::safety` |
 | 4. Watchdog de boucle | battement absent depuis `loop_watchdog_timeout` (250 ms = 5 cycles) | `TripFlag` levé, `EmergencyStop::cut_all()` via un descripteur I²C dédié, répété tant que le drapeau est levé ; `Command::WatchdogTripped` → `Halted(LoopStalled)` | thread superviseur (bin) + `core::safety` + adaptateurs PCA9685 (ADR 0011) |
@@ -1595,6 +1595,8 @@ Décisions de l'utilisateur, 2026-12-07 :
 | 2 | Comment le `Rover` apprend le déclenchement | `Command::WatchdogTripped` envoyée par le superviseur sur le canal de commandes existant ; pas de `Heartbeat` ni de drapeau dans `RoverPorts` | § 5.7, § 8, ADR 0011 |
 | 3 | Propriété du buzzer et des LED | Seul `IndicatorObserver` possède `Buzzer` et `LedStrip` ; retirés de `RoverPorts` ; `SetBuzzer`/`SetLeds` passent par `RoverEvent::IndicatorRequested` | § 5.1, § 5.7, § 5.9, ADR 0012 |
 | 4 | Arrêt de la caméra | Arrêt propre : SIGTERM, délai court, puis `kill` + `wait` ; dépendance `rustix` (pas d'`unsafe`) | § 11, ADR 0005 |
+| 5 | Valeur par défaut de `rover.safety.command_timeout` | 5 s (au lieu de 500 ms) : le client Freenove n'envoie qu'un ordre par appui de touche ; risque résiduel recalculé | § 9, § 12, ADR 0014 |
+| 6 | Ordres mecanum du client Freenove | `CMD_M_MOTOR` converti en conduite classique (moyenne par côté) ; `CMD_CAR_ROTATE` en rotation continue → `Stop` | § 3.2, [protocole-freenove.md](protocole-freenove.md) § 2.2 |
 
 ## 10. Concurrence, temps et mémoire
 
@@ -1663,7 +1665,7 @@ charge et qu'il est égal aux valeurs par défaut). Simulation sur PC :
 period = "50ms"                                      # cycle de contrôle (20 Hz)
 
 [rover.safety]
-command_timeout = "500ms"                            # Manual : arrêt sans Drive frais
+command_timeout = "5s"                               # Manual : arrêt sans Drive frais
 require_heartbeat = false                            # le client Freenove n'a pas de heartbeat
 max_speed = 0.8
 
@@ -1722,11 +1724,10 @@ Différence Pi 3 / Zero 2 W : aucune dans le code ; seules la résolution/fps ca
 
 Remarque sur le client Freenove : il n'émet qu'un ordre à l'appui d'une touche et un arrêt au
 relâchement (**vérifié** dans `Client/Main.py`, [protocole-freenove.md](protocole-freenove.md)
-§ 6) ; avec `rover.safety.command_timeout` à 500 ms, le rover s'arrête donc pendant l'appui. Pour
-ce client, augmenter ce délai (5 s dans `config/sim.toml`) et s'appuyer sur le relâchement et la
-perte de lien. La valeur par défaut pour le rover réel (500 ms) est **à trancher par
-l'utilisateur** ; risque résiduel chiffré selon ce choix : ADR 0014. Un client maison enverra ses
-ordres à 10 Hz.
+§ 6). D'où la valeur par défaut de `rover.safety.command_timeout` : **5 s** (décision de
+l'utilisateur, 2026-12-07) ; une touche maintenue roule au plus 5 s, le relâchement et la perte
+de lien arrêtent le rover. Risque résiduel chiffré : ADR 0014. Un client maison enverra ses
+ordres à 10 Hz et pourra réduire ce délai par configuration.
 
 ## 13. Stratégie de test
 

@@ -1060,7 +1060,10 @@ mod tests {
     fn manual_command_timeout() {
         let (mut rover, log) = rover();
         rover.handle_command(forward(0.5)).unwrap();
-        advance(&log, 500);
+        // Derived from the default (5 s) so that the test follows it.
+        let timeout_ms = u64::try_from(RoverConfig::default().safety.command_timeout.as_millis())
+            .expect("the default timeout fits in u64 milliseconds");
+        advance(&log, timeout_ms);
         rover.tick();
         assert_eq!(rover.state(), RoverState::Active(ModeKind::Manual));
         advance(&log, 1);

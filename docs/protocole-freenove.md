@@ -3,7 +3,7 @@
 Ce document décrit le protocole parlé par le client de pilotage livré avec le kit Freenove
 4WD Smart Car et sa prise en charge par `terrarover-remote` (ADR 0009). Il a été relevé dans le
 code de référence Freenove (serveur Python `Code/Server/` : `main.py`, `message.py`,
-`command.py`, `tcp_server.py`, `server.py`, `motor.py`, `servo.py`, `led.py` ; client PC
+`command.py`, `tcp_server.py`, `server.py`, `car.py`, `motor.py`, `servo.py`, `led.py` ; client PC
 `Code/Client/` : `Main.py`, `Command.py`, `Video.py`). Ce code n'a été que lu, jamais exécuté.
 
 Implémentation : `crates/terrarover-remote/src/freenove/` — `protocol.rs` (analyse et encodage
@@ -69,8 +69,8 @@ Liste complète des `CMD_*` de `Server/command.py` et `Client/Command.py` :
 | Commande | Paramètres | Sens Freenove | Traduction TerraRover |
 |---|---|---|---|
 | `CMD_MOTOR` | `d1#d2#d3#d4`, chacun dans `-4095..=4095` | Rapport cyclique de chaque moteur, ordre `set_motor_model` : avant gauche, arrière gauche, avant droit, arrière droit ; le serveur multiplie par 0,8 | `Command::Drive(DriveCommand::Wheels)` avec `Speed = d / 4095` ; **les quatre à 0 → `Command::Stop`** |
-| `CMD_M_MOTOR` | `angle1#vitesse1#angle2#vitesse2` | Translation omnidirectionnelle (roues mecanum) | **Non pris en charge → `Command::Stop`** (sûreté) |
-| `CMD_CAR_ROTATE` | `angle1#vitesse1#angle2#vitesse2` | Mode rotation (thread de rotation continue, roues mecanum) | **Non pris en charge → `Command::Stop`** (sûreté) |
+| `CMD_M_MOTOR` | `angle1#vitesse1#angle2#vitesse2`, angles `-180..=180` (degrés), vitesses `0..=4095` | Roues mecanum : stick gauche = translation (angle depuis l'avant, positif à gauche), stick droit = rotation (seule sa composante latérale compte) ; mélange de `Server/main.py` | Mélange Freenove recalculé, saturé à ±4095 par roue, puis **moyenne par côté** → `Command::Drive(DriveCommand::Wheels(WheelSpeeds::sides(…)))` ; moyenne nulle des deux côtés → `Command::Stop` (§ 2.2) |
+| `CMD_CAR_ROTATE` | mêmes champs que `CMD_M_MOTOR` ; plages vérifiées seulement si `vitesse2 = 0` | Mode « Rotate-Off » du client : `vitesse2 = 0` → même mélange que `CMD_M_MOTOR` ; sinon thread `Car.mode_rotate` (rotation continue avec dérive, jusqu'à l'ordre suivant) | `vitesse2 = 0` → comme `CMD_M_MOTOR` ; **sinon `Command::Stop`**, quelles que soient les valeurs des autres champs (rotation continue non reproduite, § 2.2) |
 | `CMD_SERVO` | `servo#angle`, servo `0..=7`, angle `0..=180` | Servo 0 = pan (canal 8), 1 = tilt (canal 9) ; 90 = centre de montage | `Command::PointHead` avec `Angle = angle − 90` ; l'autre axe est conservé par la session ; servos 2–7 : non pris en charge |
 | `CMD_MODE` | `n` ou mot | `0` manuel (moteurs à 0), `1` lumière, `2` ligne, `3` ultrason ; mots du client PC : `one`→0, `two`→1, `three`→3, `four`→2 | `0` → `Command::Stop` ; `1` → `SetMode(LightFollowing)` ; `2` → `SetMode(LineFollowing)` ; `3` → `SetMode(ObstacleAvoidance)` |
 | `CMD_BUZZER` | `0` ou `1` | Buzzer éteint / allumé | `Command::SetBuzzer(bool)` (relayée à `IndicatorObserver`, ADR 0012) |
@@ -108,6 +108,68 @@ flowchart LR
   logicielles de la tête (`rover.head`) et le calibrage bornent ensuite l'angle.
 - **Mode** : la table des mots est celle de `Message_Parse` (non monotone : `three` → 3,
   `four` → 2), qui associe les boutons M-Free, M-Light, M-Sonic, M-Line aux modes 0, 1, 3, 2.
+
+### 2.2 Ordres mecanum sur roues classiques (`CMD_M_MOTOR`, `CMD_CAR_ROTATE`)
+
+Le client PC démarre en mode roues mecanum (§ 6) ; le kit visé a des roues classiques. Les
+ordres mecanum sont donc **convertis** (décision de l'utilisateur, 2026-12-07), dans
+`remote::freenove::protocol` (`MecanumOrder`) :
+
+1. **Mélange Freenove** (branche `CMD_M_MOTOR` de `Server/main.py`, recopiée expression par
+   expression, y compris la troncature vers zéro de `int()`) :
+   `LX = −int(v1·sin a1)`, `LY = int(v1·cos a1)`, `RX = int(v2·sin a2)` ;
+   `AvG = LY + LX − RX`, `ArG = LY − LX − RX`, `AvD = LY − LX + RX`, `ArD = LY + LX + RX`
+   (ordre `set_motor_model` : avant gauche, arrière gauche, avant droit, arrière droit).
+2. **Saturation à ±4095 par roue**, comme `Ordinary_Car.duty_range` : on garde les vitesses
+   qu'atteindrait réellement une voiture mecanum.
+3. **Moyenne par côté** : un châssis classique (« skid-steer ») ne peut réaliser que la moyenne
+   des deux roues d'un côté. Avant, arrière et virages sur place (roues d'un côté égales) sont
+   reproduits exactement ; une translation latérale pure (roues d'un côté opposées) donne 0
+   → `Command::Stop` ; une diagonale (une roue sur deux) donne une marche avant ou arrière
+   réduite. `Speed = (avant + arrière) / (2 × 4095)`.
+
+Valeurs exactes envoyées par `Client/Main.py` (mode par défaut, `Wheel_Flag = 1`,
+`Rotate_Flag = 1`), vérifiées par les tests unitaires de `protocol.rs` :
+
+| Touche (méthode du client) | Ligne envoyée | Roues Freenove (AvG, ArG, AvD, ArD) | Traduction TerraRover (gauche, droite) |
+|---|---|---|---|
+| W (`on_btn_ForWard`) | `CMD_M_MOTOR#0#1500#0#0` | 1500, 1500, 1500, 1500 | `Wheels` 1500/4095, 1500/4095 (avant, ≈ 37 %) |
+| S (`on_btn_BackWard`) | `CMD_M_MOTOR#180#1500#0#0` | −1500 ×4 | `Wheels` −1500/4095, −1500/4095 (arrière) |
+| Maj+A (`on_btn_Turn_Left`) | `CMD_M_MOTOR#0#0#90#1500` | −1500, −1500, 1500, 1500 | `Wheels` −1500/4095, 1500/4095 (rotation sur place à gauche) |
+| Maj+D (`on_btn_Turn_Right`) | `CMD_M_MOTOR#0#0#-90#1500` | 1500, 1500, −1500, −1500 | `Wheels` 1500/4095, −1500/4095 (rotation sur place à droite) |
+| A (`on_btn_Moveleft`) | `CMD_M_MOTOR#90#1500#0#0` | −1500, 1500, 1500, −1500 | moyennes 0 → `Stop` (translation impossible) |
+| D (`on_btn_Moveright`) | `CMD_M_MOTOR#-90#1500#0#0` | 1500, −1500, −1500, 1500 | moyennes 0 → `Stop` |
+| Q (`on_btn_Dialeft`) | `CMD_M_MOTOR#45#1500#0#0` | 0, 2120, 2120, 0 | `Wheels` 1060/4095 des deux côtés (avant réduit, ≈ 26 %) |
+| E (`on_btn_Diaright`) | `CMD_M_MOTOR#-45#1500#0#0` | 2120, 0, 0, 2120 | `Wheels` 1060/4095 des deux côtés |
+| Z (`on_btn_Diad_left`) | `CMD_M_MOTOR#135#1500#0#0` | −2120, 0, 0, −2120 | `Wheels` −1060/4095 des deux côtés (arrière réduit) |
+| X (`on_btn_Diad_right`) | `CMD_M_MOTOR#-135#1500#0#0` | 0, −2120, −2120, 0 | `Wheels` −1060/4095 des deux côtés |
+| relâchement (`on_btn_Stop`, `M_Stop`) | `CMD_M_MOTOR#0#0#0#0` | 0 ×4 | `Stop` |
+
+Mode « Rotate-Off » (`Rotate_Flag = 0`) : W, S, A, D, Q, E, Z et X envoient
+`CMD_CAR_ROTATE#0#0#angle#1500` (angle 0, 180, 90, −90, 135 ou −135) → **`Stop`** ; Maj+A et
+Maj+D envoient toujours `CMD_M_MOTOR` (tableau ci-dessus) ; le relâchement envoie
+`CMD_CAR_ROTATE#0#0#0#0` → `Stop`. Pourquoi la rotation continue n'est pas reproduite :
+`Car.mode_rotate` tourne à 2000 en faisant pivoter la direction de translation de 5° toutes
+les quelques millisecondes (dérive en ligne droite pendant la rotation) dans un thread du
+serveur, jusqu'à l'ordre suivant. Sur roues classiques, il n'en resterait qu'un pivot dans le
+sens trigonométrique **quelle que soit la touche** (avant, arrière, diagonales), mouvement
+inattendu ; et ce mouvement serait produit par le serveur sans ordre de l'opérateur, ce que
+le modèle de commande du cœur exclut (un ordre de conduite par message, borné par
+`command_timeout`).
+
+```mermaid
+flowchart LR
+    O["CMD_M_MOTOR#a1#v1#a2#v2"] --> V{"a ∈ -180..=180<br/>v ∈ 0..=4095 ?"}
+    V -->|non| E["ProtocolError::OutOfRange<br/>(ligne ignorée)"]
+    V -->|oui| M["Mélange Freenove<br/>AvG, ArG, AvD, ArD"]
+    M --> C["Saturation ±4095 par roue"]
+    C --> A["Moyenne par côté<br/>gauche, droite"]
+    A -->|"0 et 0"| S["Command::Stop"]
+    A -->|sinon| W["Drive(Wheels::sides)"]
+    R["CMD_CAR_ROTATE"] --> V2{"v2 = 0 ?"}
+    V2 -->|oui| V
+    V2 -->|"non (rotation continue)"| S
+```
 
 ## 3. Messages émis (rover → client)
 
@@ -149,7 +211,8 @@ télémétrie part au rythme de `RoverEvent::Telemetry` (`rover.control.telemetr
   keepalive), ou silence plus long que
   `remote.idle_timeout` (75 s par défaut, `"0s"` = désactivé) → `Command::LinkLost`,
   **réessayée** tant que la file est pleine. Il en va de même pour `Command::Stop`
-  (`CMD_MOTOR#0#0#0#0` au relâchement, `CMD_MODE#0`, `CMD_M_MOTOR`, `CMD_CAR_ROTATE`) : le
+  (`CMD_MOTOR#0#0#0#0` et `CMD_M_MOTOR#0#0#0#0` au relâchement, `CMD_MODE#0`, translation
+  latérale, `CMD_CAR_ROTATE`) : le
   client ne l'envoie qu'une fois, la perdre laisserait rouler le rover jusqu'au timeout de
   commande. Les autres commandes sont abandonnées si la file est pleine. Les réessais ne
   bloquent que le thread `remote-cmd`, jamais la boucle de contrôle. Le client interroge la batterie toutes les 60 s : un délai plus court que 60 s
@@ -192,17 +255,19 @@ sequenceDiagram
 ## 6. Comportement du client et réglages
 
 - Le client PC n'envoie **qu'un** `CMD_MOTOR` à l'appui d'une touche (répétition automatique
-  ignorée, `keyPressEvent`) et `CMD_MOTOR#0#0#0#0` au relâchement : **vérifié**. Avec
-  `rover.safety.command_timeout` à 500 ms, une touche maintenue arrête le rover au bout de
-  0,5 s. Pour ce client, augmenter ce délai (ex. 5 s, comme `config/sim.toml`) ; le relâchement
-  et la perte de lien arrêtent toujours le rover.
+  ignorée, `keyPressEvent`) et `CMD_MOTOR#0#0#0#0` au relâchement : **vérifié**. C'est
+  pourquoi `rover.safety.command_timeout` vaut **5 s** par défaut (décision de l'utilisateur,
+  2026-12-07, ADR 0014) : une touche maintenue roule au plus 5 s, puis le rover s'arrête
+  jusqu'au prochain appui ; le relâchement et la perte de lien arrêtent toujours le rover.
 - Le client n'envoie aucun heartbeat : garder `rover.safety.require_heartbeat = false`.
 - **Le client PC démarre en mode roues mecanum** (`Wheel_Flag = 1`, `Rotate_Flag = 1` dans
-  `Client/Main.py`) : les touches de déplacement envoient alors `CMD_M_MOTOR` /
-  `CMD_CAR_ROTATE`, traduits en `Stop` (§ 7), et **le rover ne bouge pas**. Cliquer d'abord sur
-  le bouton `Mecanum_wheels` (`on_btn_wheelchange`), qui devient `Ordinaly_wheels` : le client
-  envoie alors `CMD_MOTOR`. **Vérifié** dans le code du client ; l'application mobile reste à
-  vérifier.
+  `Client/Main.py`) : les touches de déplacement envoient alors `CMD_M_MOTOR`, **converti en
+  conduite classique** (§ 2.2) ; il n'est donc plus nécessaire de basculer le client en
+  `Ordinaly_wheels` (bouton `Mecanum_wheels`, `on_btn_wheelchange`), qui envoie `CMD_MOTOR` et
+  reste utilisable. Différences visibles en mode mecanum : A et D (translation latérale)
+  arrêtent le rover, Q/E/Z/X roulent en avant ou en arrière à vitesse réduite. Ne pas activer
+  « Rotate-Off » (`on_btn_rotate`) : les touches y envoient `CMD_CAR_ROTATE`, qui arrête le
+  rover (§ 2.2). **Vérifié** dans le code du client ; l'application mobile reste à vérifier.
 
 ## 7. Écarts avec le serveur de référence et points incertains
 
@@ -212,7 +277,9 @@ sequenceDiagram
 | Requêtes `CMD_SONIC` / `CMD_LIGHT` | Une mesure par requête (et envoi continu dans les modes autonomes) | Abonnement `1`/`0`, rapports à chaque télémétrie | Écart assumé |
 | `CMD_LED` | LED sélectionnées par le masque, seulement en mode LED 1 | Couleur appliquée à toute la bande, quel que soit le mode | Limite du port `LedStrip` du cœur (`SetLeds(Rgb)`) |
 | `CMD_LED_MOD` 2–5 | Animations | Refusées | Non implémenté |
-| `CMD_M_MOTOR`, `CMD_CAR_ROTATE` | Roues mecanum (mode **par défaut** du client PC, § 6) | `Stop` | Le kit visé a des roues classiques ; basculer le client en `Ordinaly_wheels` ; traduction éventuelle en `Wheels` (mélange mecanum appliqué à des roues classiques) **à décider** |
+| `CMD_M_MOTOR` | Roues mecanum (mode **par défaut** du client PC, § 6) ; pas de facteur 0,8 | Mélange Freenove, saturation par roue, moyenne par côté → `Wheels` ou `Stop` (§ 2.2) | Décidé (utilisateur, 2026-12-07) ; translation latérale → `Stop` |
+| `CMD_CAR_ROTATE` avec `vitesse2 ≠ 0` | Thread de rotation continue (`Car.mode_rotate`), compensé par la tension batterie | `Stop` | Écart de sûreté assumé (§ 2.2) |
+| Plages de `CMD_M_MOTOR` / `CMD_CAR_ROTATE` | Angles quelconques, vitesses non bornées (saturées par roue) | Angles `-180..=180`, vitesses `0..=4095`, sinon refus (ligne ignorée) ; exception : `CMD_CAR_ROTATE` avec `vitesse2 ≠ 0` → `Stop` sans vérifier les autres champs, pour ne jamais ignorer un ordre d'arrêt | Écart de sûreté assumé ; vitesses négatives jamais envoyées par le client PC, **à vérifier** pour l'application mobile |
 | `CMD_MODE#0` | `car_mode = 1` et moteurs à 0 | `Command::Stop` (retour à `Idle`) | Équivalent |
 | Valeurs hors plage | Saturées à ±4095 (`duty_range`), angle non borné | Refusées | Écart de sûreté assumé |
 | Tension `CMD_POWER` | `read_adc(2) × 3` (ou × 2), brute | Tension filtrée (médiane glissante, `core::safety`) | Écart assumé |

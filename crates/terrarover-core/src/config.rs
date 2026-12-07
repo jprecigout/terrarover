@@ -106,6 +106,10 @@ impl Default for ControlConfig {
 )]
 pub struct SafetyConfig {
     /// In manual mode, maximum time without a fresh drive command before stopping.
+    ///
+    /// Defaults to 5 s (user decision, ADR 0014): the Freenove client sends a
+    /// single order when a key is pressed and nothing while it is held, so a
+    /// shorter timeout would stop the rover under a held key.
     #[cfg_attr(feature = "serde", serde(with = "crate::config::duration_format"))]
     pub command_timeout: Duration,
     /// Maximum time without any operator message (when `require_heartbeat`).
@@ -125,7 +129,7 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            command_timeout: Duration::from_millis(500),
+            command_timeout: Duration::from_secs(5),
             link_timeout: Duration::from_secs(2),
             require_heartbeat: false,
             max_speed: Speed::new_unchecked(0.8),

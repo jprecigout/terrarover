@@ -381,8 +381,9 @@ mod tests {
 
     #[test]
     fn durations_need_an_explicit_unit() {
-        let config = Config::from_toml("[rover.safety]\ncommand_timeout = \"5s\"\n").unwrap();
-        assert_eq!(config.rover.safety.command_timeout, Duration::from_secs(5));
+        // Not the default (5 s), so the assertion proves the value was read.
+        let config = Config::from_toml("[rover.safety]\ncommand_timeout = \"2s\"\n").unwrap();
+        assert_eq!(config.rover.safety.command_timeout, Duration::from_secs(2));
         for toml in [
             "[rover.safety]\ncommand_timeout = 5\n",
             "[rover.safety]\ncommand_timeout = \"5\"\n",
