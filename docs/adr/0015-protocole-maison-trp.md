@@ -214,8 +214,8 @@ Les délais sont **portés par l'adaptateur** : `rover.safety.require_heartbeat`
   cesse d'émettre et tente une reconnexion.
 - Chaque session établie est tenue par une **garde RAII** (`SessionGuard`) qui envoie
   `LinkLost` dans son `Drop`, y compris lors d'une panique du thread de session ; l'envoi est
-  réessayé tant que la file est pleine, abandonné si la boucle de contrôle a disparu ou à
-  l'arrêt (comme l'ADR 0014), pour qu'un `Drop` ne bloque jamais :
+  réessayé tant que la file est pleine, abandonné si la boucle de contrôle a disparu ou après
+  le délai de lien (note 23), pour qu'un `Drop` ne bloque jamais :
   un thread de session mort ne laisse pas un mode autonome lancé par TRP sans borne de lien.
 - Les couches 1 et 2 de l'ADR 0007 et le keepalive TCP de l'ADR 0014 restent actifs sur la
   connexion : filets de sécurité.
@@ -371,6 +371,19 @@ mesure pour un alias.
 | 20 | Attente par adresse après un échec | Comptée sur **tout échec après la montée en WebSocket** (mauvaise clé, message altéré, silence, message non binaire), pas sur un échec TLS ou HTTP ; adresse IPv6 comptée par préfixe /64 ; une adresse en attente est fermée avant TLS ; 256 entrées au plus | Un vrai navigateur n'échoue jamais à ce stade ; un navigateur qui sonde le certificat ne se bloque pas lui-même ; une rotation d'adresses IPv6 ne contourne pas l'attente ; mémoire bornée |
 | 21 | Configuration `[trp.web]` | Non encore lue : `WebServer` est une bibliothèque testée seule ; le branchement dans le runtime (clé, certificat, `[trp]`) se fait à l'étape 6 | Sans thread de session (étape 5), une session remise ne serait servie par personne |
 | 22 | Délai de poignée de main de 2 s (§ 3) | Délai **global** par connexion via `DeadlineStream` (`remote::net`) : chaque lecture et écriture réarme le délai du socket avec le temps restant. Le socket remis au thread de session garde cette échéance ; le thread de session la retire (`set_deadline(None)`) et pose ses propres délais | Un délai par appel système ne suffit pas : `rustls` lit jusqu'à recevoir un enregistrement complet, un client qui envoie un octet à chaque fois tiendrait le thread des heures (slowloris) |
+
+### Étape 5 — sessions TRP `remote::trp` (2026-12-10)
+
+| # | Décision | Code | Raison |
+|---|---|---|---|
+| 23 | `LinkLost` sur perte de lien (§ 5) | `SessionGuard` met `LinkLost` en file à **toute** fin de session de commande (délai de lien, `Goodbye` du client, remplacement, arrêt, panique), **avant** d'écrire le `Goodbye` (qui peut attendre `write_timeout` face à un pair mort) ; lors d'un `takeover`, `LinkLost` de l'ancienne session puis `Stop` de la nouvelle. Réessai tant que la file est pleine, quel que soit le drapeau d'arrêt, borné au délai de lien (1 s) ; le `Stop` d'ouverture et les arrêts du client ont la même borne ; si le `Stop` d'ouverture n'a pas pu être mis en file, la session est refusée (`Goodbye(Shutdown)`), la garantie d'ordre du § 7 n'étant plus tenue | Une seule règle, toujours sûre : le rover s'arrête et revient à `Idle` ; le nouveau pilote repart de là. Au-delà de 1 s de file pleine, la boucle de contrôle est bloquée et le chien de garde du cœur (ADR 0011) prend le relais ; le thread de session reste libre de lire son socket |
+| 24 | `Pong { t, state }` | État suivi depuis les événements (`StateChanged`, télémétrie) : `Other` tant qu'aucun n'est arrivé ; la session vidéo répond toujours `Other` | Le thread de session ne lit pas l'état du rover (il appartient au thread `control`) |
+| 25 | Ordres de conduite refusés (§ 6, « sauf refus d'adaptateur ») | File pleine : ordre de conduite abandonné et journalisé, **sans** `Ack` ; valeurs hors plage déjà refusées au décodage (fin de session) | Un `Ack` d'échec à 10 Hz n'apporte rien : l'ordre suivant le remplace |
+| 26 | — | Au plus 64 ordres en attente de résultat ; au-delà, le plus ancien est oublié (son `Outcome` ne viendra pas, le client le traite comme inconnu, ADR 0016) | Mémoire bornée |
+| 27 | Délais du § 5 | `TrpSessionConfig` : `Timing` annoncé (200 ms, 1 s, 300 ms), lecture du socket toutes les 20 ms (`poll_interval`), écriture bornée à 1 s (au-delà : lien perdu) ; minuteries sur l'horloge `Clock` injectée | La boucle unique d'un thread de session voit le socket, les événements, les minuteries, l'arrêt et le remplacement au moins toutes les 20 ms |
+| 28 | — | La logique de session (`ControlLogic`) est séparée des E/S : sans socket ni thread, elle reçoit une trame, un événement ou l'heure et rend les messages à envoyer ; elle dépose les requêtes par le port interne `Submit` (file de commandes réelle, factice en test) et tire leurs identifiants de l'allocateur partagé | Testée sans réseau ni thread |
+| 29 | Homme mort : « dernier ordre = conduite non nulle » (§ 5) | Armé par un ordre de conduite non nul ; désarmé seulement par un relâchement (conduite nulle) **mis en file**, ou par un ordre **mis en file** qui met fin à la conduite manuelle : `Stop`, arrêt d'urgence, `SetMode` d'un mode autonome. Klaxon, LED, tête, `Resume` et `SetMode(Manual)` le laissent armé (le cœur garde l'ordre de conduite en cours). Un ordre refusé (file pleine) le laisse armé | Le relâchement n'est envoyé qu'une fois : perdu, il laisserait le rover rouler jusqu'au `command_timeout` du cœur (5 s) ; une page figée après un coup de klaxon doit toujours arrêter le rover en 300 ms ; un mode autonome choisi juste après une conduite ne doit pas être annulé |
+| 30 | Session vidéo (§ 8) | Le client **doit** aussi envoyer `Ping` sur la session vidéo : elle ferme sur `LinkTimeout` après 1 s de silence, comme la commande (et rend la caméra). Cadence des images tenue sur l'échéance précédente (pas de dérive due à la lecture toutes les 20 ms). Un `takeover` vidéo rend la caméra puis la reprend (redémarrage de `rpicam-vid`) | Exigence pour le client de l'étape 7 ; un client figé ne garde pas la caméra allumée |
 
 ## Alternatives considérées
 

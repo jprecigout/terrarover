@@ -11,7 +11,7 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | Pattern | Module | En une phrase |
 |---|---|---|
 | [Ports & Adapters](#1-ports--adapters-architecture-hexagonale) | tout le workspace | Le cœur ne voit que des traits. |
-| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}`, `terrarover_remote::freenove::{protocol, command_server, video_server}`, `terrarover_remote::web::WebServer` | Traduire un matériel ou un protocole vers un port. |
+| [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}`, `terrarover_remote::freenove::{protocol, command_server, video_server}`, `terrarover_remote::web::WebServer`, `terrarover_remote::trp::{TrpControlServer, TrpVideoServer}` | Traduire un matériel ou un protocole vers un port. |
 | [Strategy](#3-strategy) | `terrarover_core::modes::{manual, obstacle, line, light}` | Un mode de conduite = un objet interchangeable. |
 | [Factory](#3-bis-factory-fabrique-simple) | `terrarover_core::modes::create` | Un `ModeKind` → la stratégie configurée. |
 | [State](#4-state) | `terrarover_core::state`, `terrarover_remote::arbiter::RemoteArbiter` | Cycle de vie du rover par `enum` et transition pure ; protocole autorisé à piloter. |
@@ -20,7 +20,7 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
 | [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}`, `terrarover_trp::{wire::{Permille, HeadDegrees, VersionRange}, crypto::Psk}` | Unités, grandeurs matérielles et identifiants typés. |
-| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk`, `terrarover_remote::{camera::CameraUse, arbiter::TrpLease, web::Occupied}` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
+| [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk`, `terrarover_remote::{camera::CameraUse, arbiter::TrpLease, web::Occupied, trp::SessionGuard}` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 | [Typestate](#12-typestate-session-trp) | `terrarover_trp::session` | Une session TRP ne peut envoyer d'ordre qu'après poignée de main et `Hello`. |
 
@@ -59,6 +59,11 @@ flowchart LR
     sur un compteur avancé à la main par les tests) (implémentés) ; `SimDrivetrain` reproduit le cache de
     canaux de `PcaDrivetrain` et le refus d'écriture sous `TripFlag`, ce qui permet de tester la
     chaîne d'arrêt sur PC ;
+  - `terrarover_remote::trp::{TrpControlServer, TrpVideoServer}` (implémentés) : adaptateurs des
+    sessions TRP ; `trp::convert` traduit les types du fil (`terrarover_trp::wire`) en `Command`
+    et les `RoverEvent` en messages, sans que le cœur ni le crate de protocole se connaissent ;
+    les décisions de la session de commande (`ControlLogic`) sont séparées des E/S et testées
+    avec de simples horodatages ;
   - `terrarover_remote::web::WebServer` (implémenté) : adaptateur d'entrée qui transforme des
     connexions TLS en sessions TRP authentifiées (page de pilotage, WebSocket, poignée de main
     Noise et `Hello`) et les remet au thread de session ; il ne touche jamais le rover ;
@@ -520,6 +525,10 @@ flowchart LR
 ## 10. RAII
 
 - **Où** :
+  - `SessionGuard` (`terrarover_remote::trp`, implémenté) : créé dès l'ouverture d'une session de
+    commande TRP ; son `Drop` met `LinkLost` en file (tentatives bornées à ≈ 1 s pour ne jamais
+    bloquer), quelle que soit la fin de la session : délai de lien, `Goodbye`, remplacement,
+    arrêt, panique du thread ;
   - `Occupied` (`terrarover_remote::web`, implémenté) : créé par le serveur web au moment de la
     remise et porté par `NewSession` ; c'est un **compteur** de sessions vivantes du canal : le
     canal est « occupé » (sessions sans `takeover` refusées) tant qu'au moins une garde vit,

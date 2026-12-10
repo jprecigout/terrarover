@@ -17,6 +17,7 @@
 //! | [`arbiter`] | [`RemoteArbiter`]: Freenove suspended while a TRP session holds a [`TrpLease`] (ADR 0015 § 7) |
 //! | [`camera`] | [`SharedCamera`]: camera shared by the video servers, [`CameraUse`] (ADR 0015 § 8) |
 //! | [`net`] | [`net::DeadlineStream`]: socket whose reads and writes all end by an overall deadline (slowloris) |
+//! | [`trp`] | [`trp::TrpControlServer`], [`trp::TrpVideoServer`]: TRP sessions handed over by the web server (ADR 0015 § 4 to § 8) |
 //! | [`web`] | [`WebServer`]: HTTPS pilot page and WebSocket upgrade, Noise handshake, handoff of authenticated TRP sessions (ADR 0015 § 1, § 2, § 9) |
 //!
 //! Every server runs on its own thread with blocking sockets and short
@@ -31,6 +32,7 @@ pub mod arbiter;
 pub mod camera;
 pub mod freenove;
 pub mod net;
+pub mod trp;
 pub mod web;
 
 pub use arbiter::{Pilot, RemoteArbiter, TrpLease};
