@@ -135,3 +135,5 @@ d'erreur (journal systemd).
 
 **Sécurité** : le protocole Freenove n'a aucune authentification ; n'exposer les ports 5000 et
 8000 que sur un réseau de confiance ([docs/protocole-freenove.md](docs/protocole-freenove.md)).
+Le client navigateur (protocole TRP, [docs/protocole-trp.md](docs/protocole-trp.md)) est
+authentifié et chiffré ; quand il suffit, désactiver Freenove (`remote.enabled = false`).

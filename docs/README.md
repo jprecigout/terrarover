@@ -11,7 +11,8 @@ Raspberry Pi 3 ou Zero 2 W, écrite en Rust. Les règles du projet sont dans
 | [architecture.md](architecture.md) | Vue d'ensemble hexagonale, crates, ports (signatures Rust), flux de données, machine d'états, arrêt sûr, concurrence, caméra, configuration, tests |
 | [design-patterns.md](design-patterns.md) | Patterns retenus (nom, module, raison, alternatives, diagramme) et patterns écartés |
 | [materiel.md](materiel.md) | Inventaire, brochage, adresses I²C, constantes électriques, points à confirmer — **fait foi pour le matériel** |
-| [deploiement.md](deploiement.md) | Compilation croisée, archive, installation et mise à jour sur le Pi (service systemd), désinstallation, tests des scripts, dépannage |
+| [deploiement.md](deploiement.md) | Compilation croisée, archive, installation et mise à jour sur le Pi (service systemd), client navigateur (clé, certificat, activation, mode d'emploi de la page), désinstallation, tests des scripts, dépannage |
+| [protocole-trp.md](protocole-trp.md) | Protocole TRP du client navigateur : HTTPS, poignée de main Noise, trames, messages (indices postcard), acquittements, délais et sûreté, fin de session et reconnexion, vidéo, compatibilité, limites |
 | [protocole-freenove.md](protocole-freenove.md) | Protocole TCP du client Freenove (commandes `CMD_*`, télémétrie, vidéo), conversions, écarts et limites de sécurité |
 | [adr/](adr/) | Décisions d'architecture |
 | [assets/logo/](assets/logo/) | Logo : bannière du README (`terrarover-banner.svg`), icône (`terrarover-icon.svg`), version monochrome pour l'impression 3D (`terrarover-print.svg`) |
