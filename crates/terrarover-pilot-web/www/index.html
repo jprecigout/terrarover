@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!--
+  Pilot page of TerraRover (ADR 0015 § 1, step 7). Served by the rover over
+  HTTPS with a strict Content-Security-Policy: no inline script or style,
+  everything comes from the rover itself (style.css, app.js and the
+  WebAssembly module built by scripts/build-pilot-web.sh).
+-->
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>TerraRover — pilote</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <h1>TerraRover</h1>
+    <span id="link" class="pill pill-off">Déconnecté</span>
+    <span id="state" class="pill">État inconnu</span>
+    <span id="rtt" class="muted"></span>
+  </header>
+
+  <!-- Key entry: shown until a session opens with the stored key. -->
+  <section id="key-panel" class="panel" hidden>
+    <h2>Clé du rover</h2>
+    <p class="muted">Collez la clé affichée par <code>terrarover keygen</code> sur le rover.</p>
+    <form id="key-form" autocomplete="off">
+      <input id="key-input" type="password" autocomplete="off" spellcheck="false"
+             placeholder="Clé en base64 (44 caractères)" aria-label="Clé du rover">
+      <label class="check"><input id="key-remember" type="checkbox"> Se souvenir sur cet appareil</label>
+      <div class="row">
+        <button type="submit" class="primary">Se connecter</button>
+        <button type="button" id="key-forget">Oublier la clé enregistrée</button>
+      </div>
+      <p id="key-error" class="error" hidden></p>
+    </form>
+  </section>
+
+  <!-- Another device holds the control session. -->
+  <section id="busy-panel" class="panel" hidden>
+    <p id="busy-text"></p>
+    <div class="row">
+      <button type="button" id="takeover" class="primary">Prendre la main</button>
+      <button type="button" id="busy-cancel">Annuler</button>
+    </div>
+  </section>
+
+  <main id="cockpit" class="cockpit">
+    <section class="video-box">
+      <canvas id="video" width="640" height="480" aria-label="Vidéo du rover"></canvas>
+      <p id="video-status" class="overlay">Vidéo indisponible</p>
+    </section>
+
+    <section class="panel telemetry" aria-label="Télémétrie">
+      <dl>
+        <dt>Batterie</dt><dd id="t-battery">—</dd>
+        <dt>Distance</dt><dd id="t-range">—</dd>
+        <dt>Ligne</dt><dd id="t-line">—</dd>
+        <dt>Moteurs G / D</dt><dd id="t-power">—</dd>
+      </dl>
+    </section>
+
+    <section class="panel drive" aria-label="Conduite">
+      <div id="pad" class="pad" aria-label="Joystick tactile"><div id="knob" class="knob"></div></div>
+      <div class="drive-side">
+        <label>Puissance max <output id="power-out">60 %</output>
+          <input id="power" type="range" min="20" max="100" step="5" value="60">
+        </label>
+        <div class="row">
+          <button type="button" id="stop" class="warn">Stop</button>
+          <button type="button" id="resume">Reprendre</button>
+        </div>
+        <p class="muted small">
+          Clavier : ZQSD / WASD ou flèches, Espace = Stop, Échap = arrêt d'urgence.<br>
+          Manette : stick gauche, B = Stop, Y = arrêt d'urgence.
+        </p>
+      </div>
+    </section>
+
+    <section class="panel controls" aria-label="Commandes">
+      <label>Mode
+        <select id="mode">
+          <option value="manual">Manuel</option>
+          <option value="obstacle-avoidance">Évitement d'obstacles</option>
+          <option value="line-following">Suivi de ligne</option>
+          <option value="light-following">Suivi de lumière</option>
+        </select>
+      </label>
+      <label>Tête — horizontal
+        <input id="pan" type="range" min="-90" max="90" step="5" value="0">
+      </label>
+      <label>Tête — vertical
+        <input id="tilt" type="range" min="-90" max="90" step="5" value="0">
+      </label>
+      <div class="row">
+        <button type="button" id="center">Centrer la tête</button>
+        <button type="button" id="buzzer">Klaxon (maintenir)</button>
+      </div>
+      <div class="row">
+        <label class="inline">LED <input id="leds" type="color" value="#000000"></label>
+        <button type="button" id="leds-off">Éteindre</button>
+      </div>
+    </section>
+
+    <section class="panel journal" aria-label="Journal">
+      <h2>Journal</h2>
+      <ol id="log" reversed></ol>
+    </section>
+  </main>
+
+  <!-- Always visible, whatever is scrolled or open (ADR 0015 plan, step 7). -->
+  <footer class="estop-bar">
+    <button type="button" id="estop" class="estop">ARRÊT D'URGENCE</button>
+  </footer>
+</body>
+</html>

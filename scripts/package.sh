@@ -4,6 +4,9 @@
 #
 # Usage: scripts/package.sh [--no-build] [--binary PATH] [--output-dir DIR]
 #
+# Building runs scripts/build-pilot-web.sh first (browser pilot page, embedded
+# in the binary), then cross.
+#
 #   --no-build        reuse the binary of a previous cross build
 #                     ($CARGO_TARGET_DIR or target/, aarch64-unknown-linux-gnu/release)
 #   --binary PATH     pack this binary instead (implies --no-build)
@@ -91,10 +94,16 @@ build() {
     command -v cross >/dev/null 2>&1 ||
         die "cross not found: cargo install cross --git https://github.com/cross-rs/cross" \
             "(Docker or Podman is also required, see docs/deploiement.md)"
+    # The browser pilot page is embedded in the binary (ADR 0015 step 7):
+    # built first, then required by crates/terrarover/build.rs, so that an
+    # archive never ships the placeholder page. stdout is redirected: it is
+    # reserved for the archive path.
+    "$SCRIPT_DIR/build-pilot-web.sh" >&2
     info "Building terrarover for $TARGET with cross"
     # No `--features sim`: the binary deployed on the Pi carries no simulation
-    # (ADR 0002). stdout is redirected: it is reserved for the archive path.
-    (cd -- "$REPO_ROOT" && cross build --release --target "$TARGET" -p terrarover) >&2
+    # (ADR 0002). The variable reaches the container through Cross.toml.
+    (cd -- "$REPO_ROOT" &&
+        TERRAROVER_REQUIRE_PILOT_WEB=1 cross build --release --target "$TARGET" -p terrarover) >&2
 }
 
 default_binary() {
@@ -117,6 +126,16 @@ check_binary() {
     header="$(od -An -tx1 -N20 -- "$binary" | tr -d ' \n')"
     if [[ "${header:0:12}" != 7f454c460201 || "${header:36:4}" != "$EM_AARCH64" ]]; then
         die "$binary is not an aarch64 Linux executable"
+    fi
+}
+
+# A reused binary (--no-build, --binary) may predate the pilot page or have
+# been built without it: warn, since the browser would get the placeholder.
+# The WebAssembly glue names its module, which the placeholder never does.
+check_pilot_page() {
+    if ! grep -qaF 'terrarover_pilot_web_bg.wasm' -- "$1"; then
+        printf 'WARNING: %s has no embedded pilot page (scripts/build-pilot-web.sh, then rebuild)\n' \
+            "$1" >&2
     fi
 }
 
@@ -163,6 +182,7 @@ main() {
         BINARY="$(default_binary)"
     fi
     check_binary "$BINARY"
+    check_pilot_page "$BINARY"
 
     local version commit name archive
     version="$(cargo_version)"

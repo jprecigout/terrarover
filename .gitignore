@@ -1,3 +1,5 @@
 /target/
 # Release archives (scripts/package.sh).
 /dist/
+# Browser pilot page built by scripts/build-pilot-web.sh (embedded by the binary).
+/crates/terrarover-pilot-web/pkg/

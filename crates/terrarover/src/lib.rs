@@ -13,6 +13,7 @@
 //! | [`config`] | TOML configuration file ([`config::Config`]) |
 //! | [`runtime`] | Threads, channels, [`runtime::Supervisor`], [`runtime::SignalHandler`], ordered shutdown |
 //! | [`secrets`] | TRP key file and TLS private key: permission check, generation (`keygen`) |
+//! | [`pilot_site`] | Browser pilot page embedded at build time (`build.rs`, ADR 0015 step 7) |
 //! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] (one per network adapter, with its [`observers::EventFilter`]) |
 //! | `sim` | Simulated composition and real-time clock pump (feature `sim`) |
 //!
@@ -25,6 +26,7 @@
 pub mod banner;
 pub mod config;
 pub mod observers;
+pub mod pilot_site;
 pub mod runtime;
 pub mod secrets;
 #[cfg(feature = "sim")]

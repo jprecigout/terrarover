@@ -8,6 +8,7 @@ members = [
     "crates/terrarover-remote",
     "crates/terrarover-sim",
     "crates/terrarover-trp",
+    "crates/terrarover-pilot-web",
     "crates/terrarover",
 ]
 
@@ -32,8 +33,14 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 # Only what NNpsk0_25519_ChaChaPoly_BLAKE2s needs (smaller WebAssembly).
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom"] }
 zeroize = "1"
-# Random pre-shared key of `terrarover keygen` (ADR 0015 § 3).
+# Random pre-shared key of `terrarover keygen` (ADR 0015 § 3); JavaScript
+# backend of the browser client (`terrarover-pilot-web`).
 getrandom = "0.4"
+# Browser client only (`terrarover-pilot-web`, ADR 0015 step 7). The version of
+# `wasm-bindgen` must match the `wasm-bindgen` command-line tool exactly
+# (`scripts/build-pilot-web.sh` checks it).
+wasm-bindgen = "0.2"
+serde_json = "1"
 # HTTPS and WebSocket server of the browser client (ADR 0015 § 2, § 9).
 # Only `terrarover-remote` uses them. `ring` rather than `aws-lc-rs`: builds
 # with `cross` for aarch64 without CMake (ADR 0006).
@@ -65,3 +72,14 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# WebAssembly of the browser client (`scripts/build-pilot-web.sh`). Not the
+# release profile: the module cannot unwind (`panic = "abort"`, a panic only
+# breaks the page, the rover keeps its own safety), is optimized for size
+# (downloaded over Wi-Fi), and keeps its custom sections (`strip =
+# "debuginfo"`), which `wasm-bindgen` reads to detect the WebAssembly features.
+[profile.pilot-web]
+inherits = "release"
+opt-level = "s"
+strip = "debuginfo"
+panic = "abort"
