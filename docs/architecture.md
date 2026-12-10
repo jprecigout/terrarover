@@ -76,6 +76,7 @@ flowchart BT
     REM["terrarover-remote<br/>lib · protocole réseau"]
     TRP["terrarover-trp<br/>lib · protocole TRP sans E/S<br/>(aussi compilé en WebAssembly)"]
     BIN["terrarover<br/>bin · racine de composition"]
+    PW["terrarover-pilot-web<br/>cdylib WebAssembly · client navigateur"]
 
     HW --> CORE
     SIM --> CORE
@@ -85,6 +86,8 @@ flowchart BT
     BIN --> REM
     BIN -.->|"feature sim"| SIM
     REM --> TRP
+    PW --> TRP
+    BIN -.->|"page intégrée à la compilation<br/>(build.rs, pas de dépendance Cargo)"| PW
     CORE -.->|"dev-dependency, tests/ uniquement"| SIM
 ```
 
@@ -95,6 +98,7 @@ flowchart BT
 | `terrarover-sim` | lib | Équivalents simulés de chaque port, horloge manuelle, monde 2D (`SimWorld`) avec obstacles et ligne, injection de pannes. | `thiserror` |
 | `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent` ; arbitre Freenove/TRP et caméra partagée ; serveur HTTPS/WebSocket du client navigateur (`web`, ADR 0015). | `terrarover-trp`, `thiserror`, `tracing`, `rustls` 0.23 (fournisseur `ring`), `rustls-pki-types` 1, `tungstenite` 0.30 (sans TLS intégré), `httparse` 1 ; dev : `terrarover-sim`, `rcgen` 0.14 |
 | `terrarover-trp` | lib | Protocole TRP (ADR 0015) sans E/S, partagé par le rover et le client navigateur : types de fil validés, encodage `postcard`, clé pré-partagée, session Noise `NNpsk0` en typestate, découpage vidéo. Ne dépend **pas** du cœur : les conversions ↔ `Command`/`RoverEvent` sont dans l'adaptateur (`terrarover-remote::trp`, étape 5). | `snow` 0.10 (sans fonctionnalités par défaut), `postcard` 1, `serde`, `base64` 0.22, `zeroize` 1, `thiserror` |
+| `terrarover-pilot-web` | cdylib + lib | Client navigateur (ADR 0015 étape 7) : sessions de commande et de vidéo, heartbeat, répétition de la conduite, chien de garde du lien, étiquetage des acquittements, réassemblage des images ; politique de reconnexion (`ReconnectPolicy`) ; façade `wasm-bindgen` (`ControlLink`, `VideoLink`, `Reconnect`) utilisée par la page `www/` (HTML, CSS, JavaScript). Compilé en `wasm32-unknown-unknown` par `scripts/build-pilot-web.sh` ; la logique est testée nativement. | `terrarover-trp`, `wasm-bindgen` 0.2, `serde`, `serde_json` 1, `thiserror` ; `getrandom` 0.4 (backend `wasm_js`) pour la cible WebAssembly seulement |
 | `terrarover` | bin (+ lib pour les tests) | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml` 1, `tracing-subscriber` 0.3, `signal-hook` 0.4, `lexopt` 0.3 ; `linux-embedded-hal` (sous-commande `stop`, cibles Linux) ; `terrarover-sim` derrière la feature `sim` (**non** activée par défaut, ADR 0002 règle 5 : `--features sim`) |
 
 Justification détaillée et alternatives : ADR 0002. Points saillants :
@@ -129,7 +133,8 @@ terrarover/
 │   ├── install.sh          # sur le Pi : installation et mise à jour idempotentes
 │   └── uninstall.sh        # sur le Pi : désinstallation (--purge)
 ├── scripts/                # sur le PC
-│   ├── package.sh          # cross build + dist/terrarover-<version>-aarch64.tar.gz + SHA-256
+│   ├── build-pilot-web.sh  # page de pilotage WASM → crates/terrarover-pilot-web/pkg/
+│   ├── package.sh          # page, cross build + dist/terrarover-<version>-aarch64.tar.gz + SHA-256
 │   ├── deploy.sh           # package, scp, sudo ./install.sh par ssh
 │   └── test-install.sh     # tests des scripts sans Pi (fausses commandes système)
 ├── crates/
@@ -150,6 +155,11 @@ terrarover/
 │   │            observer.rs}
 │   ├── terrarover-trp/                                 # protocole TRP sans E/S (aussi WASM)
 │   │   └── src/{lib.rs, error.rs, wire.rs, codec.rs, crypto.rs, session.rs, video.rs}
+│   ├── terrarover-pilot-web/                           # client navigateur (WASM, ADR 0015 ét. 7)
+│   │   ├── src/{lib.rs, bindings.rs, connection.rs, control.rs, error.rs, heartbeat.rs,
+│   │   │        reconnect.rs, time.rs, update.rs, video.rs}
+│   │   ├── www/{index.html, style.css, app.js}            # page, servie telle quelle
+│   │   └── pkg/                                          # produit par build-pilot-web.sh (ignoré par git)
 │   ├── terrarover-remote/
 │   │   ├── src/{lib.rs, arbiter.rs, camera.rs, net.rs,
 │   │   │        freenove/{mod.rs, protocol.rs, command_server.rs, keepalive.rs, video_server.rs},
@@ -158,18 +168,21 @@ terrarover/
 │   │   └── tests/{command_server.rs, video_server.rs,     # TCP sur 127.0.0.1, port 0
 │   │              web_server.rs, trp_sessions.rs}        # TLS réel, certificat généré (rcgen)
 │   └── terrarover/
-│       ├── build.rs                                      # commit Git court (bannière)
-│       ├── src/{main.rs, lib.rs, banner.rs, config.rs, runtime.rs, observers.rs, sim.rs}
+│       ├── build.rs                                      # commit Git court (bannière), page de pilotage
+│       ├── src/{main.rs, lib.rs, banner.rs, config.rs, runtime.rs, observers.rs, pilot_site.rs,
+│       │        secrets.rs, sim.rs}
 │       └── tests/{runtime_sim.rs, cli.rs}               # runtime complet simulé, exécutable
 ├── README.md               # lancer en simulation et sur le Pi
 └── docs/
 ```
 
-**État d'avancement** : les cinq crates de l'arborescence sont membres du workspace
-(`terrarover-core`, `terrarover-hardware`, `terrarover-remote`, `terrarover-sim`, `terrarover`) ;
+**État d'avancement** : les sept crates de l'arborescence sont membres du workspace
+(`terrarover-core`, `terrarover-hardware`, `terrarover-remote`, `terrarover-sim`,
+`terrarover-trp`, `terrarover-pilot-web`, `terrarover`) ;
 `config/terrarover.example.toml`, `config/sim.toml`, `deploy/` (unité systemd, scripts
-d'installation) et `scripts/` (archive, déploiement, tests des scripts) existent.
-`Cross.toml` (ADR 0006) et `config/zero2w.toml` restent à écrire. Le profil `release` (ADR 0006,
+d'installation), `scripts/` (page de pilotage, archive, déploiement, tests des scripts) et
+`Cross.toml` (ADR 0006 ; transmet `TERRAROVER_REQUIRE_PILOT_WEB` au conteneur) existent.
+`config/zero2w.toml` reste à écrire. Le profil `release` (ADR 0006,
 dont `panic = "unwind"`) est en place. Écarts d'implémentation : § 3.1 (matériel), § 3.2
 (réseau), § 3.3 (binaire).
 
@@ -244,6 +257,7 @@ serveur Python).
 | 14 | `stop` : « ouvre le bus, écrit `ALL_LED_OFF` » | `PcaEmergencyStop` sur un `I2cdev` neuf (`hardware.board.i2c_bus`, `hardware.pwm.address`), sans reconfigurer la puce | Même chemin que l'arrêt d'urgence (ADR 0007) |
 | 15 | `signal-hook`, `toml` (versions non fixées) | `signal-hook` 0.4 (feature `iterator` seule), `toml` 1.x (sans `display`), `tracing-subscriber` 0.3 (`fmt`, `env-filter`, `ansi`) | Dernières versions, fonctionnalités minimales |
 | 16 | — | Bannière (`banner`) : art ASCII sur stderr au début de `run` et en tête de `--help` si la sortie est un terminal (couleurs du logo sauf `NO_COLOR` non vide ou `TERM=dumb`, règle appliquée aussi aux journaux) ; sinon une seule ligne (message `tracing` pour `run`) ; `run --no-banner` ; jamais pour `stop` ; commit court embarqué par `build.rs` s'il est disponible | Identifier la version en service sans gêner le journal systemd ni retarder le démarrage (écriture unique, erreurs ignorées, avant les threads) |
+| 17 | — (ADR 0015 étape 7) | Page de pilotage intégrée au binaire : `build.rs` pose la cfg `pilot_web` si `crates/terrarover-pilot-web/pkg/` est complet, `pilot_site` l'intègre par `include_bytes!` (`/`, `style.css`, `app.js`, glue JavaScript, module `application/wasm`) ; sinon `StaticSite::placeholder` et un `warn` au démarrage de `[trp]`. `TERRAROVER_REQUIRE_PILOT_WEB=1` (posé par `scripts/package.sh`, transmis à `cross` par `Cross.toml`) fait de l'absence une erreur de compilation | `cargo build` et `cargo test` restent possibles sans chaîne WebAssembly ; le code qui manipule la clé est livré avec le binaire qu'il pilote (aucun fichier à installer ni à altérer sur la carte SD) ; une archive ne part jamais avec la page provisoire |
 
 ## 4. Responsabilités des composants
 
@@ -1863,6 +1877,7 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 | Serveurs réseau | `crates/terrarover-remote/tests/` | TCP réel sur `127.0.0.1`, port 0 : commandes reçues, `LinkLost` à la déconnexion et après silence, télémétrie renvoyée, client unique, trames vidéo préfixées, pas de doublon, cadence, arrêt rapide ; caméra `SimCamera` |
 | Runtime | `crates/terrarover/tests/runtime_sim.rs`, `runtime` `#[cfg(test)]` | Runtime complet en simulation : commande TCP → moteurs simulés, perte de lien → `Idle`, télémétrie et vidéo, `Shutdown` → threads joints et sorties coupées, boucle bloquée → watchdog (`TripFlag`, `cut_all`, `Halted(LoopStalled)`) puis `Resume` → drapeau abaissé, échec d'initialisation → `cut_all` ; `Supervisor` avec horloge manuelle |
 | Exécutable | `crates/terrarover/tests/cli.rs` | `terrarover` lancé en processus (construit avec `--features sim`) : aide et version, bannière hors terminal (une ligne pour `--help`, un message de journal pour `run`, rien pour `stop`), erreurs de ligne de commande et de configuration, `stop` avec configuration invalide (coupure de repli puis erreur), `run --sim` arrêté proprement par SIGTERM |
+| Client navigateur | `terrarover-pilot-web` `#[cfg(test)]` | Sessions contre un faux rover (`ServerSession` de `terrarover-trp`), horloge `Millis` fournie par le test : poignée de main, mauvaise clé, `Busy`, heartbeat et perte de lien, répétition et limitation de la conduite, « commandes au repos d'abord », étiquetage des acquittements, réassemblage vidéo, politique de reconnexion (`ReconnectPolicy`) ; page essayée dans Chrome sans interface contre `run --sim` (ADR 0015, note 49) |
 | Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
 
 ## 14. Évolutions prévues

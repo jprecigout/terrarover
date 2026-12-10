@@ -1,0 +1,7 @@
+# Configuration of `cross` (ADR 0006), used by scripts/package.sh.
+
+[build.env]
+# Set by scripts/package.sh: crates/terrarover/build.rs then refuses to build
+# a binary without the browser pilot page (ADR 0015 step 7). The page itself
+# is read from the workspace, which cross mounts in the container.
+passthrough = ["TERRAROVER_REQUIRE_PILOT_WEB"]

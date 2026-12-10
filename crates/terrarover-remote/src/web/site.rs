@@ -1,9 +1,9 @@
 //! Static files served to the browser (the pilot page, ADR 0015 § 1).
 //!
-//! The files are given by the composition root; the real pilot page
-//! (`terrarover-pilot-web`, step 7 of the ADR 0015 plan) will be embedded in
-//! the binary. Until then, [`StaticSite::placeholder`] serves a page that
-//! says so.
+//! The files are given by the composition root, which embeds the pilot page
+//! (`terrarover-pilot-web`, step 7 of the ADR 0015 plan) in the binary. A
+//! binary built without it serves [`StaticSite::placeholder`], which says
+//! so.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -55,7 +55,7 @@ impl StaticSite {
         self.files.get(path)
     }
 
-    /// Page shown until the pilot client exists.
+    /// Page shown by a binary built without the pilot page.
     #[must_use]
     pub fn placeholder() -> Self {
         Self::new().with_file(
@@ -63,7 +63,8 @@ impl StaticSite {
             "text/html; charset=utf-8",
             &b"<!DOCTYPE html><html lang=\"fr\"><meta charset=\"utf-8\">\
 <title>TerraRover</title><h1>TerraRover</h1>\
-<p>Le client de pilotage n'est pas encore install\xc3\xa9.</p></html>"[..],
+<p>Le client de pilotage n'est pas int\xc3\xa9gr\xc3\xa9 \xc3\xa0 ce binaire : \
+lancer <code>scripts/build-pilot-web.sh</code> puis recompiler.</p></html>"[..],
         )
     }
 }

@@ -7,7 +7,8 @@ matériel et la configuration du système (I²C, SPI, console série) sont décr
 
 | Script | Où | Rôle |
 |---|---|---|
-| [`scripts/package.sh`](../scripts/package.sh) | PC | `cross build` (sans la feature `sim`) puis archive `dist/terrarover-<version>-aarch64.tar.gz` et sa somme SHA-256 |
+| [`scripts/build-pilot-web.sh`](../scripts/build-pilot-web.sh) | PC | Page de pilotage du navigateur (WebAssembly), intégrée ensuite au binaire ; lancé par `package.sh` |
+| [`scripts/package.sh`](../scripts/package.sh) | PC | Page de pilotage, `cross build` (sans la feature `sim`) puis archive `dist/terrarover-<version>-aarch64.tar.gz` et sa somme SHA-256 |
 | [`scripts/deploy.sh`](../scripts/deploy.sh) | PC | Archive, copie sur le Pi, vérification de la somme, `sudo ./install.sh` |
 | [`deploy/install.sh`](../deploy/install.sh) | Pi (root) | Installation et mise à jour idempotentes |
 | [`deploy/uninstall.sh`](../deploy/uninstall.sh) | Pi (root) | Désinstallation (`--purge` pour tout retirer) |
@@ -20,6 +21,13 @@ matériel et la configuration du système (I²C, SPI, console série) sont décr
 - Rust stable et `cargo` ;
 - Docker (ou Podman) et [`cross`](https://github.com/cross-rs/cross) :
   `cargo install cross --git https://github.com/cross-rs/cross` ;
+- pour la page de pilotage du navigateur (intégrée au binaire, § 2 bis) : la cible WebAssembly
+  et l'outil `wasm-bindgen` **à la version exacte** de la dépendance `wasm-bindgen` de
+  `Cargo.lock` (le script le vérifie et donne la commande) :
+  `rustup target add wasm32-unknown-unknown` et
+  `cargo install wasm-bindgen-cli --version <version de wasm-bindgen dans Cargo.lock>` (le
+  script affiche la commande exacte) ; `wasm-opt` (paquet `binaryen`) est
+  facultatif et réduit la taille du module ;
 - un client OpenSSH (`ssh`, `scp`) ; une clé SSH installée sur le Pi (`ssh-copy-id pi@rover.local`)
   évite de saisir le mot de passe à chaque connexion.
 
@@ -164,6 +172,55 @@ journalctl -u terrarover -b | grep "web server listening"
 
 Puis ouvrir `https://rover.local:8443/` (ou l'adresse IP du rover) dans le navigateur. Tant qu'un
 navigateur pilote, puis `resume_delay` (30 s) après, le client Freenove est refusé.
+
+La page est intégrée au binaire par `scripts/package.sh` (qui lance `scripts/build-pilot-web.sh`
+avant `cross` et refuse de produire une archive sans elle). Un binaire compilé à la main sans
+cette étape sert une page provisoire et le journalise au démarrage (`pilot page not embedded`).
+
+### Utilisation de la page
+
+```mermaid
+stateDiagram-v2
+    [*] --> Clé : pas de clé enregistrée
+    [*] --> Connexion : clé enregistrée
+    Clé --> Connexion : « Se connecter »
+    Connexion --> Connecté : session ouverte
+    Connexion --> Clé : échec, clé jamais acceptée (clé, certificat, rover injoignable)
+    Connexion --> LienPerdu : échec après un pilotage réussi
+    Connexion --> Occupé : un autre appareil pilote
+    Occupé --> Connexion : « Prendre la main »
+    Connecté --> LienPerdu : plus de réponse pendant 1 s
+    LienPerdu --> Connexion : nouvel essai (1 s, puis jusqu'à 10 s)
+    Connecté --> Occupé : un autre appareil a pris la main
+    Connecté --> Pause : page masquée (Stop, fin de session)
+    Pause --> Connexion : page de nouveau visible (sans prendre la main)
+```
+
+- **Clé** : coller le contenu de `trp.key` ; « Se souvenir sur cet appareil » la garde dans le
+  navigateur (seulement après une connexion réussie). « Oublier la clé enregistrée » l'efface.
+  Après un échec de connexion, la page ne réessaie pas d'elle-même : le rover impose une attente
+  croissante (1 s à 30 s) à une adresse qui échoue.
+- **Conduite** : clavier (ZQSD ou WASD selon la disposition — ce sont les mêmes touches
+  physiques —, ou flèches), manette (stick gauche) ou joystick tactile ; « Puissance max »
+  borne la vitesse. Tant qu'une commande est tenue, la page la répète 10 fois par seconde ; si
+  la page se fige, le rover s'arrête seul en 0,3 s.
+- **Commandes au repos d'abord** : après l'ouverture d'une session, un Stop, un arrêt d'urgence,
+  un mode autonome ou un arrêt décidé par le rover (sûreté, batterie), la conduite ne reprend qu'après avoir relâché les commandes. Une touche
+  restée enfoncée pendant une reconnexion ne relance donc pas le rover.
+- **Arrêt d'urgence** : bouton rouge toujours visible en bas de l'écran, touche Échap, bouton Y
+  de la manette ; « Reprendre » sort de l'arrêt si sa cause a disparu. Espace ou bouton B :
+  Stop.
+- **Page masquée** (autre onglet, écran verrouillé) : la page envoie Stop, ferme ses sessions et
+  se reconnecte quand elle redevient visible ; si un autre appareil a pris le pilotage entre-temps,
+  elle affiche « Occupé » au lieu de le lui retirer.
+- **Lien perdu** : la page réessaie (1 s, puis jusqu'à 10 s). Pendant les deux premières secondes,
+  elle remplace sa propre session restée ouverte sur le rover ; au-delà, elle ne prend pas la main
+  à un autre appareil sans « Prendre la main ».
+- **Plusieurs appareils** : un seul pilote à la fois. Un second appareil voit « Un autre
+  appareil pilote déjà le rover » et peut « Prendre la main » ; le premier voit alors qu'il a été
+  remplacé.
+- **Vidéo** : ouverte après la session de pilotage ; « Pas de caméra sur le rover » si le rover
+  n'en a pas.
 
 ## 3. Installation manuelle de l'archive
 

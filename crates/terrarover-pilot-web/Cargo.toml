@@ -1,0 +1,28 @@
+[package]
+name = "terrarover-pilot-web"
+description = "Browser pilot client of TerraRover (ADR 0015 § 1): TRP sessions compiled to WebAssembly, behind a small wasm-bindgen API used by the pilot page (`www/`)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# `cdylib`: the WebAssembly module loaded by the page; `rlib`: native unit
+# tests of the session logic (`cargo test --all`, no browser needed).
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+terrarover-trp.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+# Updates handed to the page as one JSON array per call (`JSON.parse`).
+serde_json = { workspace = true }
+# JavaScript glue (`scripts/build-pilot-web.sh` runs the matching
+# `wasm-bindgen` command-line tool).
+wasm-bindgen = { workspace = true }
+
+# In the browser, snow draws the Noise ephemeral keys from `getrandom`, whose
+# JavaScript backend (`crypto.getRandomValues`) must be enabled by the final
+# WebAssembly crate (ADR 0015, note 7). Native builds keep the OS backend.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }

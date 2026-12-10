@@ -6,7 +6,7 @@ le travail incomplet (`CLAUDE.md`). Un pattern n'est retenu que s'il simplifie l
 
 **État d'implémentation** : tous les patterns de ce document sont en place dans le code, aux
 chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-hardware`,
-`terrarover-remote` et le binaire `terrarover`).
+`terrarover-remote`, `terrarover-pilot-web` et le binaire `terrarover`).
 
 | Pattern | Module | En une phrase |
 |---|---|---|
@@ -14,12 +14,12 @@ chemins indiqués ci-dessous (`terrarover-core`, `terrarover-sim`, `terrarover-h
 | [Adapter](#2-adapter) | `terrarover_sim::{actuators, sensors, camera}`, `terrarover_hardware::{drivetrain, servo, analog, ultrasonic, line, buzzer, leds, emergency, camera}`, `terrarover_remote::freenove::{protocol, command_server, video_server}`, `terrarover_remote::web::WebServer`, `terrarover_remote::trp::{TrpControlServer, TrpVideoServer}` | Traduire un matériel ou un protocole vers un port. |
 | [Strategy](#3-strategy) | `terrarover_core::modes::{manual, obstacle, line, light}` | Un mode de conduite = un objet interchangeable. |
 | [Factory](#3-bis-factory-fabrique-simple) | `terrarover_core::modes::create` | Un `ModeKind` → la stratégie configurée. |
-| [State](#4-state) | `terrarover_core::state`, `terrarover_remote::arbiter::RemoteArbiter` | Cycle de vie du rover par `enum` et transition pure ; protocole autorisé à piloter. |
+| [State](#4-state) | `terrarover_core::state`, `terrarover_remote::arbiter::RemoteArbiter`, `terrarover_pilot_web::{connection::Connection, control}` | Cycle de vie du rover par `enum` et transition pure ; protocole autorisé à piloter ; session et flux de conduite du navigateur. |
 | [Command](#5-command) | `terrarover_core::command` | Les ordres sont des données. |
 | [Observer](#6-observer) | `terrarover_core::event` (+ `event::indicator`), `terrarover_sim::observer`, `terrarover::observers` | Diffuser les événements sans couplage. |
-| [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads. |
+| [Facade](#7-facade) | `terrarover_core::rover`, `terrarover::runtime::Runtime`, `terrarover_pilot_web::bindings` | `Rover` : deux méthodes pour tout piloter ; `Runtime` : trois pour faire tourner les threads ; `ControlLink`/`VideoLink`/`Reconnect` : le protocole vu du JavaScript. |
 | [Builder](#8-builder) | `terrarover_sim::world::SimWorldBuilder`, `terrarover_hardware::builder::HardwareBuilder` | Construire un ensemble cohérent d'adaptateurs. |
-| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}`, `terrarover_trp::{wire::{Permille, HeadDegrees, VersionRange}, crypto::Psk}` | Unités, grandeurs matérielles et identifiants typés. |
+| [Newtype](#9-newtype) | `terrarover_core::units`, `terrarover_core::command::RequestId`, `terrarover_hardware::{chips, drivetrain::Duty, config::GpioLine}`, `terrarover_trp::{wire::{Permille, HeadDegrees, VersionRange}, crypto::Psk}`, `terrarover_pilot_web::time::Millis` | Unités, grandeurs matérielles et identifiants typés. |
 | [RAII](#10-raii) | `terrarover_core::rover`, `terrarover_core::event::indicator`, `terrarover_hardware::{drivetrain, camera, buzzer, leds, gpio}`, `terrarover_remote::freenove::ServerHandle`, `terrarover::runtime::{Runtime, CutOffGuard}`, `terrarover::sim::ClockPump`, `terrarover_trp::crypto::Psk`, `terrarover_remote::{camera::CameraUse, arbiter::TrpLease, web::Occupied, trp::SessionGuard}` | Libérer = mettre en sécurité, arrêter = joindre, effacer un secret. |
 | [Proxy](#11-proxy-bus-i²c-partagé) | `terrarover_hardware::bus::SharedI2c` | Un bus I²C partagé, une transaction à la fois. |
 | [Typestate](#12-typestate-session-trp) | `terrarover_trp::session` | Une session TRP ne peut envoyer d'ordre qu'après poignée de main et `Hello`. |
@@ -279,6 +279,40 @@ stateDiagram-v2
     Resuming --> FreenoveOpen : resume_delay écoulé
 ```
 
+- **Machines d'états du navigateur** (`terrarover-pilot-web`, ADR 0015 étape 7) :
+  - `connection::Connection` : la page garde **un** objet par WebSocket, alors que les états de
+    `terrarover_trp::session` sont des typestates consommés (§ 12). Un `enum` privé `Phase`
+    (`Handshake` → `AwaitingWelcome` → `Open` → `Closed`) les porte : chaque message reçu fait
+    avancer la phase ; toute erreur laisse `Closed` (l'état est retiré par `mem::replace` et
+    n'est remis qu'en cas de succès). Le typestate garde ses garanties à l'intérieur : la
+    phase `Open` est la seule à détenir une `ClientSession`, donc la seule qui puisse envoyer.
+  - `control::DriveStream` : flux de conduite (`Disarmed` → `Armed` → `Driving`), avec la règle
+    « commandes au repos d'abord » : après l'ouverture, un `Stop`, un arrêt d'urgence ou un mode
+    autonome, ainsi que lorsque le rover quitte lui-même la conduite manuelle (arrêt de sûreté,
+    `Halted`), aucune conduite n'est envoyée avant un relâchement. Deux champs (`armed`,
+    `current`) suffisent ; les transitions sont testées sur `Millis` simulé.
+
+```mermaid
+stateDiagram-v2
+    state "Connection (Phase)" as C {
+        [*] --> Handshake : start (message 1)
+        Handshake --> AwaitingWelcome : message 2 (Hello en file)
+        AwaitingWelcome --> Open : Welcome
+        AwaitingWelcome --> Closed : Goodbye ou erreur
+        Open --> Closed : Goodbye, erreur, close, abort
+        Handshake --> Closed : erreur (mauvaise clé)
+    }
+    state "DriveStream" as D {
+        [*] --> Disarmed : session ouverte
+        Disarmed --> Armed : conduite (0, 0)
+        Armed --> Driving : conduite ≠ 0 (envoyée)
+        Driving --> Driving : répétée toutes les 100 ms
+        Driving --> Armed : conduite (0, 0) (envoyée une fois)
+        Driving --> Disarmed : Stop, arrêt d'urgence, mode autonome, arrêt du rover
+        Armed --> Disarmed : Stop, arrêt d'urgence, mode autonome, arrêt du rover
+    }
+```
+
 ## 5. Command
 
 - **Où** : `terrarover_core::command::Command` (enum), consommé par `Rover::handle_command`.
@@ -424,6 +458,30 @@ flowchart LR
     RT --> CG["CutOffGuard<br/>(cut_all au Drop)"]
 ```
 
+- **Troisième façade** : `terrarover_pilot_web::bindings` (`ControlLink`, `VideoLink`,
+  `isValidKey`). Le JavaScript de la page ne voit que des nombres, des chaînes et des
+  `Uint8Array` : il appelle une méthode, vide `takeOutgoing()` dans la WebSocket et lit
+  `takeUpdates()` (un tableau JSON aux noms stables, `"active:line-following"`). Clé, nonces,
+  numéros de trame, heartbeat, répétition de la conduite, reconnexion et `takeover` restent en
+  Rust, testés nativement (`ControlPilot`, `VideoPilot`, `ReconnectPolicy` derrière la classe
+  `Reconnect`) ; la façade ne fait que convertir les types. Restent en JavaScript : les
+  entrées (priorité tactile > manette > clavier), la suspension quand la page est masquée et la
+  détection « pas de caméra » (ADR 0015, note 38).
+- **Alternatives écartées** : exposer les types de fil au JavaScript (`serde-wasm-bindgen`) :
+  la page dépendrait de l'encodage des `enum` de `terrarover-trp` ; écrire le heartbeat et la
+  répétition en JavaScript : règles de sûreté écrites deux fois et non testées.
+
+```mermaid
+flowchart LR
+    JS["app.js<br/>(WebSocket, clavier, manette, canvas)"] -->|"receive · poll · drive · stop…"| F["ControlLink / VideoLink / Reconnect (Facade)"]
+    F --> CP["ControlPilot / VideoPilot"]
+    CP --> CN["Connection (State)"]
+    CN --> TS["terrarover_trp::session (Typestate)"]
+    CP --> HB["Heartbeat"]
+    F --> RP["ReconnectPolicy"]
+    F -->|"takeOutgoing · takeUpdates (JSON)"| JS
+```
+
 ## 8. Builder
 
 - **Où** :
@@ -509,7 +567,11 @@ sequenceDiagram
     hors plage reçue du réseau est refusée, jamais saturée ; `VersionRange` (min ≤ max) ;
   - `terrarover_trp::crypto::Psk` (implémenté) : clé pré-partagée de 32 octets, dont le `Debug`
     n'affiche jamais le contenu, sans `PartialEq` (une comparaison naïve de secrets n'est pas en
-    temps constant), effacée à sa destruction (§ 10).
+    temps constant), effacée à sa destruction (§ 10) ;
+  - `terrarover_pilot_web::time::Millis` (implémenté) : instant de l'horloge de la page
+    (`performance.now()`) en millisecondes entières ; `from_js` sature (NaN, négatif, infini) au
+    lieu de paniquer, `wrapping_u32` donne les 32 bits du `Ping` (aller-retour calculé en
+    arithmétique modulaire).
 - **Pourquoi** : les erreurs typiques d'un robot sont des confusions d'unités (cm/mm, degrés
   Freenove 0–180 contre angle centré, duty contre ratio). Le type porte l'invariant (bornes) et
   la conversion (`TryFrom`) est l'unique endroit où une valeur brute entre.
@@ -663,6 +725,9 @@ classDiagram
 - **Alternatives écartées** : un `enum` d'états avec `match` à chaque message (les erreurs
   d'ordre deviennent des erreurs d'exécution) ; laisser `snow` porter seul l'état (il ne
   connaît ni le `Hello`, ni les versions, ni la numérotation).
+- **Dans le navigateur** : la page garde un objet par WebSocket ; `terrarover_pilot_web::
+  connection::Connection` range donc les typestates du client dans un `enum` (pattern State,
+  § 4). Les garanties restent : seule la phase `Open` détient une `ClientSession`.
 
 ```mermaid
 stateDiagram-v2

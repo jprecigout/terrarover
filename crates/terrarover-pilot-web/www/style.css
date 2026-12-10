@@ -1,0 +1,127 @@
+/* Pilot page of TerraRover: one column on a phone, two on a wide screen.
+   The emergency stop bar is fixed at the bottom and never covered. */
+
+:root {
+  --bg: #111418;
+  --panel: #1b2027;
+  --line: #2c333d;
+  --text: #e6e9ee;
+  --muted: #8b95a3;
+  --accent: #3d8bfd;
+  --ok: #2fb36d;
+  --warn: #e0a030;
+  --danger: #d9342b;
+  --estop-height: 4.5rem;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: 0 0.75rem calc(var(--estop-height) + 1.5rem + env(safe-area-inset-bottom));
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+h1 { font-size: 1.2rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+code { font-size: 0.9em; }
+[hidden] { display: none !important; }
+
+.bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem;
+  padding: 0.75rem 0;
+}
+
+.pill {
+  border: 1px solid var(--line); border-radius: 999px;
+  padding: 0.15rem 0.6rem; font-size: 0.85rem;
+}
+.pill-off { color: var(--muted); }
+.pill-wait { color: var(--warn); border-color: var(--warn); }
+.pill-on { color: var(--ok); border-color: var(--ok); }
+.pill-bad { color: #fff; background: var(--danger); border-color: var(--danger); }
+
+.muted { color: var(--muted); }
+.small { font-size: 0.8rem; }
+.error { color: #ff8a80; }
+
+.panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 0.75rem;
+  padding: 0.75rem; margin-bottom: 0.75rem;
+}
+
+.row { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 0.5rem 0; }
+
+label { display: block; margin: 0.4rem 0; }
+label.inline, label.check { display: inline-flex; align-items: center; gap: 0.4rem; }
+input[type="range"], select, input[type="password"] { width: 100%; }
+input[type="password"], select {
+  background: var(--bg); color: var(--text); border: 1px solid var(--line);
+  border-radius: 0.5rem; padding: 0.5rem; font: inherit;
+}
+
+button {
+  font: inherit; color: var(--text); background: #2a313b;
+  border: 1px solid var(--line); border-radius: 0.5rem;
+  padding: 0.55rem 0.9rem; min-height: 2.75rem; cursor: pointer;
+  touch-action: manipulation;
+}
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: var(--accent); }
+button.warn { background: var(--warn); border-color: var(--warn); color: #111; font-weight: 600; }
+button.held { outline: 2px solid var(--accent); }
+
+.cockpit { display: grid; gap: 0.75rem; }
+.cockpit > .panel { margin: 0; }
+
+@media (min-width: 900px) {
+  .cockpit { grid-template-columns: 3fr 2fr; }
+  .video-box { grid-row: span 2; }
+}
+
+.video-box { position: relative; background: #000; border-radius: 0.75rem; overflow: hidden; }
+#video { display: block; width: 100%; height: auto; aspect-ratio: 4 / 3; }
+.overlay {
+  position: absolute; inset: 0; margin: 0; display: grid; place-items: center;
+  color: var(--muted); pointer-events: none;
+}
+
+.telemetry dl { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 1rem; margin: 0; }
+.telemetry dt { color: var(--muted); }
+.telemetry dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.drive { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
+.drive-side { flex: 1 1 12rem; }
+
+/* Touch joystick: the pad captures the pointer; the page must not scroll
+   or zoom under the finger. */
+.pad {
+  position: relative; width: 11rem; height: 11rem; flex: none;
+  border-radius: 50%; border: 2px solid var(--line);
+  background: radial-gradient(circle, #252c35 0 30%, #1b2027 31%);
+  touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.knob {
+  position: absolute; left: 50%; top: 50%; width: 4rem; height: 4rem;
+  margin: -2rem 0 0 -2rem; border-radius: 50%;
+  background: var(--accent); opacity: 0.85; pointer-events: none;
+}
+
+.journal ol { margin: 0; padding-left: 1.2rem; font-size: 0.9rem; max-height: 12rem; overflow: auto; }
+.journal li.bad { color: #ff8a80; }
+.journal li.good { color: #9be3b8; }
+
+.estop-bar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+  padding: 0.5rem 0.75rem calc(0.5rem + env(safe-area-inset-bottom));
+  background: rgba(17, 20, 24, 0.92); border-top: 1px solid var(--line);
+}
+.estop {
+  width: 100%; height: var(--estop-height);
+  background: var(--danger); border: 3px solid #ff6b63; color: #fff;
+  font-size: 1.4rem; font-weight: 800; letter-spacing: 0.05em;
+}
+.estop:active { background: #a8231c; }

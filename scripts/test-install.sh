@@ -22,6 +22,7 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd -P)"
 readonly SCRIPT_DIR REPO_ROOT
 
 readonly SCRIPTS=(
+    "$REPO_ROOT/scripts/build-pilot-web.sh"
     "$REPO_ROOT/scripts/package.sh"
     "$REPO_ROOT/scripts/deploy.sh"
     "$REPO_ROOT/scripts/test-install.sh"

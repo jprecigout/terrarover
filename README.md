@@ -14,7 +14,9 @@ est dans [`docs/`](docs/README.md).
 | `terrarover-core` | Domaine sans E/S : unités, ports, machine d'états, modes de conduite, sûreté |
 | `terrarover-hardware` | Adaptateurs Linux (PCA9685, ADS7830, GPIO, SPI, `rpicam-vid`) |
 | `terrarover-sim` | Adaptateurs simulés et monde 2D, pour les tests et la simulation |
-| `terrarover-remote` | Protocole TCP du client Freenove (commandes port 5000, vidéo port 8000) |
+| `terrarover-remote` | Protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), serveur HTTPS du client navigateur |
+| `terrarover-trp` | Protocole TRP du client navigateur, sans E/S (partagé par le rover et le navigateur) |
+| `terrarover-pilot-web` | Client navigateur : sessions TRP compilées en WebAssembly et page de pilotage (`www/`) |
 | `terrarover` | Exécutable : configuration, threads, signaux, sous-commandes `run` et `stop` |
 
 ## Vérifications
@@ -48,6 +50,27 @@ source lumineuse, caméra synthétique) ; Ctrl+C l'arrête proprement. Le client
 piloter la simulation depuis une autre machine, fournir une configuration avec
 `remote.command_address` / `remote.video_address` explicites. Un exécutable compilé sans
 `--features sim` refuse `run --sim` avec un message d'erreur.
+
+### Page de pilotage du navigateur
+
+La page servie par le rover en HTTPS (`[trp]`, ADR 0015) est compilée en WebAssembly puis
+intégrée à l'exécutable. Une fois pour toutes :
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version <X.Y.Z>  # version de wasm-bindgen dans Cargo.lock
+                                                 # (scripts/build-pilot-web.sh l'affiche)
+```
+
+Puis, avant de compiler `terrarover`, et à chaque modification du client :
+
+```sh
+scripts/build-pilot-web.sh       # écrit crates/terrarover-pilot-web/pkg/ (ignoré par git)
+```
+
+Sans cette étape, l'exécutable compile quand même et sert une page provisoire qui l'indique
+(`scripts/package.sh` l'exécute de lui-même et refuse une archive sans la page). Clé, certificat
+et utilisation de la page : [docs/deploiement.md § 2 bis](docs/deploiement.md).
 
 ### Bannière, version et couleurs
 

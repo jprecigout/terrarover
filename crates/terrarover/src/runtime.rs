@@ -45,13 +45,14 @@ use terrarover_core::{Rover, RoverPorts};
 use terrarover_remote::freenove::{FreenoveRemoteServer, VideoServer, VideoServerConfig};
 use terrarover_remote::trp::{TrpControlServer, TrpControlSetup, TrpVideoServer, TrpVideoSetup};
 use terrarover_remote::web::{
-    StaticSite, TlsServerConfig, WebServer, WebSetup, session_queue, tls_config_from_pem,
+    TlsServerConfig, WebServer, WebSetup, session_queue, tls_config_from_pem,
 };
 use terrarover_remote::{RemoteArbiter, ServerHandle, SharedCamera};
 use terrarover_trp::Psk;
 
 use crate::config::Config;
 use crate::observers::{ChannelObserver, LogObserver, trp_events};
+use crate::pilot_site;
 
 /// Everything a composition (hardware or simulation) hands to the runtime.
 pub struct RuntimeParts {
@@ -786,8 +787,8 @@ fn start_trp(parts: TrpParts<'_>) -> anyhow::Result<Vec<ServerHandle>> {
         WebSetup {
             tls,
             psk,
-            // The pilot page of step 7 replaces it (ADR 0015 plan).
-            site: StaticSite::placeholder(),
+            // Embedded at build time; placeholder if it was not built.
+            site: pilot_site::site(),
             control: control_queue,
             video: video_queue,
             clock: Arc::clone(&clock),
@@ -796,6 +797,12 @@ fn start_trp(parts: TrpParts<'_>) -> anyhow::Result<Vec<ServerHandle>> {
     )
     .context("[trp.web] address")?;
     let address = web.local_addr();
+    if !pilot_site::EMBEDDED {
+        tracing::warn!(
+            "pilot page not embedded in this binary (scripts/build-pilot-web.sh): \
+             the browser gets a placeholder page"
+        );
+    }
     let mut handles = vec![web.spawn()?];
     handles.push(
         TrpControlServer::new(
