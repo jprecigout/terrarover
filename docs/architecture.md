@@ -87,7 +87,8 @@ flowchart BT
     BIN -.->|"feature sim"| SIM
     REM --> TRP
     PW --> TRP
-    BIN -.->|"page intégrée à la compilation<br/>(build.rs, pas de dépendance Cargo)"| PW
+    BIN -.->|"page intégrée à la compilation<br/>(build.rs, pas de dépendance Cargo de production)"| PW
+    BIN -.->|"dev-dependency, tests/pilot_client.rs"| PW
     CORE -.->|"dev-dependency, tests/ uniquement"| SIM
 ```
 
@@ -99,7 +100,7 @@ flowchart BT
 | `terrarover-remote` | lib | Adaptateur entrant/sortant réseau : protocole TCP du client Freenove (commandes port 5000, vidéo port 8000), traduction ↔ `Command`/`RoverEvent` ; arbitre Freenove/TRP et caméra partagée ; serveur HTTPS/WebSocket du client navigateur (`web`, ADR 0015). | `terrarover-trp`, `thiserror`, `tracing`, `rustls` 0.23 (fournisseur `ring`), `rustls-pki-types` 1, `tungstenite` 0.30 (sans TLS intégré), `httparse` 1 ; dev : `terrarover-sim`, `rcgen` 0.14 |
 | `terrarover-trp` | lib | Protocole TRP (ADR 0015) sans E/S, partagé par le rover et le client navigateur : types de fil validés, encodage `postcard`, clé pré-partagée, session Noise `NNpsk0` en typestate, découpage vidéo. Ne dépend **pas** du cœur : les conversions ↔ `Command`/`RoverEvent` sont dans l'adaptateur (`terrarover-remote::trp`, étape 5). | `snow` 0.10 (sans fonctionnalités par défaut), `postcard` 1, `serde`, `base64` 0.22, `zeroize` 1, `thiserror` |
 | `terrarover-pilot-web` | cdylib + lib | Client navigateur (ADR 0015 étape 7) : sessions de commande et de vidéo, heartbeat, répétition de la conduite, chien de garde du lien, étiquetage des acquittements, réassemblage des images ; politique de reconnexion (`ReconnectPolicy`) ; façade `wasm-bindgen` (`ControlLink`, `VideoLink`, `Reconnect`) utilisée par la page `www/` (HTML, CSS, JavaScript). Compilé en `wasm32-unknown-unknown` par `scripts/build-pilot-web.sh` ; la logique est testée nativement. | `terrarover-trp`, `wasm-bindgen` 0.2, `serde`, `serde_json` 1, `thiserror` ; `getrandom` 0.4 (backend `wasm_js`) pour la cible WebAssembly seulement |
-| `terrarover` | bin (+ lib pour les tests) | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml` 1, `tracing-subscriber` 0.3, `signal-hook` 0.4, `lexopt` 0.3 ; `linux-embedded-hal` (sous-commande `stop`, cibles Linux) ; `terrarover-sim` derrière la feature `sim` (**non** activée par défaut, ADR 0002 règle 5 : `--features sim`) |
+| `terrarover` | bin (+ lib pour les tests) | Racine de composition : configuration TOML, construction des adaptateurs, threads, signaux, journalisation, sous-commandes `run` / `stop`. | `anyhow`, `serde`, `toml` 1, `tracing-subscriber` 0.3, `signal-hook` 0.4, `lexopt` 0.3 ; `linux-embedded-hal` (sous-commande `stop`, cibles Linux) ; `terrarover-sim` derrière la feature `sim` (**non** activée par défaut, ADR 0002 règle 5 : `--features sim`) ; dev : `terrarover-pilot-web`, `rcgen`, `rustls`, `rustls-pki-types`, `tungstenite` |
 
 Justification détaillée et alternatives : ADR 0002. Points saillants :
 
@@ -171,7 +172,9 @@ terrarover/
 │       ├── build.rs                                      # commit Git court (bannière), page de pilotage
 │       ├── src/{main.rs, lib.rs, banner.rs, config.rs, runtime.rs, observers.rs, pilot_site.rs,
 │       │        secrets.rs, sim.rs}
-│       └── tests/{runtime_sim.rs, cli.rs}               # runtime complet simulé, exécutable
+│       └── tests/                                        # runtime simulé, exécutable, client navigateur natif (ADR 0015 ét. 8)
+│           ├── {runtime_sim.rs, runtime_trp.rs, pilot_client.rs, cli.rs}
+│           └── common/{mod.rs, native.rs}
 ├── README.md               # lancer en simulation et sur le Pi
 └── docs/
 ```
@@ -1878,6 +1881,7 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 | Runtime | `crates/terrarover/tests/runtime_sim.rs`, `runtime` `#[cfg(test)]` | Runtime complet en simulation : commande TCP → moteurs simulés, perte de lien → `Idle`, télémétrie et vidéo, `Shutdown` → threads joints et sorties coupées, boucle bloquée → watchdog (`TripFlag`, `cut_all`, `Halted(LoopStalled)`) puis `Resume` → drapeau abaissé, échec d'initialisation → `cut_all` ; `Supervisor` avec horloge manuelle |
 | Exécutable | `crates/terrarover/tests/cli.rs` | `terrarover` lancé en processus (construit avec `--features sim`) : aide et version, bannière hors terminal (une ligne pour `--help`, un message de journal pour `run`, rien pour `stop`), erreurs de ligne de commande et de configuration, `stop` avec configuration invalide (coupure de repli puis erreur), `run --sim` arrêté proprement par SIGTERM |
 | Client navigateur | `terrarover-pilot-web` `#[cfg(test)]` | Sessions contre un faux rover (`ServerSession` de `terrarover-trp`), horloge `Millis` fournie par le test : poignée de main, mauvaise clé, `Busy`, heartbeat et perte de lien, répétition et limitation de la conduite, « commandes au repos d'abord », conduite périmée après un gel de la page, étiquetage des acquittements, réassemblage vidéo, politique de reconnexion (`ReconnectPolicy`) ; page essayée dans Chrome sans interface contre `run --sim` (ADR 0015, note 49) |
+| Client navigateur ↔ rover | `crates/terrarover/tests/runtime_trp.rs` : client TRP brut (étape 6) ; `pilot_client.rs` : logique de la page (étape 8) ; feature `sim` | Logique de session de la page (`ControlPilot`, `VideoPilot`, `ReconnectPolicy`) exécutée **nativement** sur TLS + WebSocket réels contre le runtime complet en simulation ; une boucle de test (`tests/common/native.rs`) joue le rôle de `app.js`. Vérifié sur les moteurs simulés : conduite tenue puis relâchée, double acquittement de chaque ordre, arrêt d'urgence et reprise avec commande tenue, page figée arrêtée par l'homme mort avant la fin du lien, reprise de sa propre session fantôme (`takeover`), second appareil `Busy` puis « Prendre la main », vidéo maintenue par ses `Ping` puis caméra éteinte, mauvaise clé sans effet sur Freenove, `Goodbye(Shutdown)` à l'arrêt (ADR 0015, notes 50 à 52) |
 | Sur cible | manuel, roues levées | `terrarover run --config ...`, `terrarover stop` |
 
 ## 14. Évolutions prévues

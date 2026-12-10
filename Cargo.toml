@@ -25,6 +25,9 @@ terrarover-sim = { path = "crates/terrarover-sim" }
 terrarover-hardware = { path = "crates/terrarover-hardware", default-features = false }
 terrarover-remote = { path = "crates/terrarover-remote" }
 terrarover-trp = { path = "crates/terrarover-trp" }
+# Native client of the integration tests of the `terrarover` binary (ADR 0015,
+# step 8): the browser session logic, without the browser.
+terrarover-pilot-web = { path = "crates/terrarover-pilot-web" }
 thiserror = "2"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

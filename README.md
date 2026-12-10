@@ -33,7 +33,8 @@ scripts/test-install.sh   # scripts de déploiement : bash -n, shellcheck, tests
 
 La simulation n'est pas compilée par défaut dans l'exécutable (feature `sim` du paquet
 `terrarover`, ADR 0002) : `cargo test --all` n'exécute donc pas les tests qui lancent le runtime
-simulé (`crates/terrarover/tests/runtime_sim.rs`, test `simulation` de `tests/cli.rs`).
+simulé (`crates/terrarover/tests/runtime_sim.rs`, `runtime_trp.rs`, `pilot_client.rs`, test
+`simulation` de `tests/cli.rs`).
 **`cargo test --all --all-features` est obligatoire** avant toute revue ; les deux variantes
 doivent passer.
 

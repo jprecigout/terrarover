@@ -1327,6 +1327,7 @@ dependencies = [
  "signal-hook",
  "terrarover-core",
  "terrarover-hardware",
+ "terrarover-pilot-web",
  "terrarover-remote",
  "terrarover-sim",
  "terrarover-trp",

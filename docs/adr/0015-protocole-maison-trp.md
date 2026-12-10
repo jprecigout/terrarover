@@ -419,6 +419,8 @@ mesure pour un alias.
 | # | Décision | Code | Raison |
 |---|---|---|---|
 | 50 | Précision de la note 44 (§ 5) : nouveau déclencheur, aucune règle nouvelle | **Conduite périmée** : un ordre tenu qui n'a pas été envoyé depuis plus que le `drive_refresh` annoncé (page figée) n'est plus répété ; le flux de conduite est désarmé, il faut relâcher les commandes. Vérifié avant tout envoi, dans `poll` comme dans `drive` (la page lit les commandes avant son minuteur) | Défaut trouvé par ces tests : au réveil d'une page figée plus de 0,3 s, la répétition partait **avant** l'arrivée du `StateChanged` de l'arrêt (l'événement suit l'arrêt des roues d'un cycle de contrôle et d'une scrutation de session) et relançait le rover. Le résultat dépendait d'une course de quelques dizaines de millisecondes. Reste une fenêtre étroite : le rover compte le délai depuis la **réception**, la page depuis l'**envoi** ; une répétition envoyée juste avant 300 ms mais retardée par le réseau peut arriver après l'arrêt et relancer le rover jusqu'au `StateChanged` (désarmement), puis l'homme mort suivant : 0,3 s au plus, comme une gigue réseau en conduite normale. Une marge (seuil plus court que `drive_refresh`) fermerait cette fenêtre mais arrêterait le rover sur des à-coups de la page de 0,2 à 0,3 s, qui ne l'arrêtent pas aujourd'hui ; exiger un relâchement côté rover changerait le protocole : non retenu sans décision de l'utilisateur |
+| 51 | « Client natif » (plan, étape 8) | Pas de nouveau client : la logique de la page (`ControlPilot`, `VideoPilot`, `ReconnectPolicy` de `terrarover-pilot-web`, le code même compilé en WebAssembly) est exécutée nativement par `crates/terrarover/tests/pilot_client.rs`. `tests/common/native.rs` joue le rôle de `app.js` : socket TLS + WebSocket, minuteur de 20 ms, envoi après chaque appel, fin de session et nom de fin (`endName`) transmis à la politique de reconnexion. `terrarover-pilot-web` devient une dépendance **de test** du paquet `terrarover` | Teste ensemble les deux moitiés écrites séparément (sessions du rover, règles du client) sans navigateur ni chaîne WebAssembly ; un second client natif aurait ses propres défauts et ne prouverait rien sur la page. Coût : `cargo test -p terrarover` sans `sim` compile aussi `terrarover-pilot-web` (quelques secondes) |
+| 52 | Scénarios | Runtime complet en simulation (`compose`, `[trp]` activé, certificat `rcgen`, clé en mode 600), vérifications sur les **moteurs simulés** plutôt que sur les trames ; délai de lien porté à 3 s quand il faut distinguer l'homme mort (0,3 s) ou une session fantôme de la fin du lien. Aide commune (`tests/common/mod.rs`) partagée avec `runtime_trp.rs` | Les tests portent sur les promesses de l'ADR (le rover s'arrête, ne repart pas par surprise, ne se laisse pas prendre sans « Prendre la main »), pas sur l'encodage, déjà couvert par `terrarover-trp` et `trp_sessions.rs` |
 
 ## Alternatives considérées
 
@@ -489,7 +491,8 @@ mesure pour un alias.
 6. `terrarover keygen`, vérification des permissions, configuration, procédure `mkcert`.
 7. `terrarover-pilot-web` : page pilote (clavier, manette, joystick tactile, vidéo, état,
    arrêt d'urgence toujours visible) — fait (notes 38 à 49, précisées par la note 50).
-8. Tests d'intégration client natif ↔ serveur avec le rover simulé (`terrarover-sim`).
+8. Tests d'intégration client natif ↔ serveur avec le rover simulé (`terrarover-sim`) — fait
+   (notes 50 à 52).
 9. Documentation : `architecture.md` (§ 3, dont § 3.3 n° 11, § 7.2, § 9, § 10, § 12, § 14),
    `config/terrarover.example.toml` (sections `[trp]` et `[trp.web]`, vérifié par un test),
    table des threads de `runtime.rs`, `design-patterns.md` (typestate de session, State pour
