@@ -103,6 +103,68 @@ Options de `scripts/deploy.sh` :
 | `--no-start` | Transmise à `install.sh` : installe et active sans (re)démarrer |
 | `--dry-run` | Transmise à `install.sh` : affiche les actions sur le Pi sans les exécuter (l'archive est tout de même copiée) |
 
+## 2 bis. Client navigateur (protocole TRP, ADR 0015)
+
+Le rover peut être piloté depuis un navigateur (PC ou téléphone) par HTTPS, avec une clé partagée.
+Désactivé par défaut (`[trp] enabled = false`), il demande une préparation unique : une clé, un
+certificat, et l'autorité de certification installée sur chaque appareil.
+
+### Clé partagée
+
+```sh
+# Sur le Pi.
+sudo terrarover keygen --output /etc/terrarover/trp.key
+sudo chown terrarover:terrarover /etc/terrarover/trp.key   # mode 600 déjà posé
+sudo cat /etc/terrarover/trp.key                           # à coller dans le navigateur
+```
+
+- `keygen` refuse d'écraser un fichier existant ; `--force` pour changer la clé (puis la saisir de
+  nouveau dans chaque navigateur et redémarrer le service).
+- Le rover **refuse de démarrer** si la clé ou la clé privée TLS est lisible par d'autres comptes
+  que son propriétaire, ou si leur dossier est modifiable par d'autres comptes : le message
+  indique la commande à lancer (`chmod 600`, `chmod go-w`).
+- Pour donner la clé à un téléphone, la recopier à la main ou par un gestionnaire de mots de
+  passe ; ne pas l'envoyer par courriel ni par une messagerie non chiffrée. Le navigateur peut la
+  retenir (« Se souvenir sur cet appareil »).
+
+### Certificat (`mkcert`)
+
+Sur le PC (pas sur le Pi : la clé de l'autorité de certification ne doit pas quitter le PC) :
+
+```sh
+mkcert -install                                   # crée l'autorité locale, l'installe sur le PC
+mkcert -cert-file cert.pem -key-file key.pem rover.local 192.168.1.42   # nom et IP du rover
+scp cert.pem key.pem pi@rover.local:/tmp/
+ssh pi@rover.local 'sudo install -d -m 755 /etc/terrarover/tls &&
+  sudo install -m 644 -o root -g root /tmp/cert.pem /etc/terrarover/tls/cert.pem &&
+  sudo install -m 600 -o terrarover -g terrarover /tmp/key.pem /etc/terrarover/tls/key.pem &&
+  rm /tmp/cert.pem /tmp/key.pem'
+rm key.pem                                        # la clé privée ne reste que sur le rover
+```
+
+Le nom (`rover.local` ici) et l'adresse IP doivent être ceux du Pi, tels qu'ils seront tapés dans
+l'URL ; `rover.local` est le nom utilisé dans tout ce document (l'ADR 0015 parle de
+`terrarover.local` à titre d'exemple).
+
+- **Chaque appareil** qui pilote doit faire confiance à l'autorité : `mkcert -CAROOT` donne le
+  dossier de `rootCA.pem` à copier. Android : *Paramètres › Sécurité › Chiffrement et
+  identifiants › Installer un certificat › Certificat CA*. iOS : ouvrir le fichier, installer le
+  profil, puis l'**activer** dans *Réglages › Général › Informations › Réglages des certificats*.
+- Sans l'autorité, le navigateur affiche un avertissement. Le passer reste possible, mais la page
+  de pilotage n'est alors plus garantie intègre (ADR 0015 § 2) : ne pas saisir la clé dans ces
+  conditions.
+
+### Activation
+
+```sh
+sudoedit /etc/terrarover/terrarover.toml   # [trp] enabled = true
+sudo systemctl restart terrarover
+journalctl -u terrarover -b | grep "web server listening"
+```
+
+Puis ouvrir `https://rover.local:8443/` (ou l'adresse IP du rover) dans le navigateur. Tant qu'un
+navigateur pilote, puis `resume_delay` (30 s) après, le client Freenove est refusé.
+
 ## 3. Installation manuelle de l'archive
 
 Sans `deploy.sh` (par exemple archive copiée par clé USB) :
@@ -235,3 +297,12 @@ démarrage réel du service sous `ProtectSystem=strict` et l'exécution du binai
 | Moteurs à couper manuellement | `sudo systemctl stop terrarover` ou `sudo -u terrarover terrarover stop --config /etc/terrarover/terrarover.toml` |
 | `deploy.sh` : `sha256sum: WARNING: 1 computed checksum did NOT match` | Copie corrompue : relancer `deploy.sh --no-build` |
 | `install.sh` : `unsupported architecture 'armv7l'` | Raspberry Pi OS 32 bits : réinstaller la version 64 bits |
+| `[trp] psk_file … readable by other accounts` au démarrage | `sudo chmod 600 /etc/terrarover/trp.key` (idem pour `tls/key.pem`), propriétaire `terrarover` |
+| `[trp] psk_file: cannot read secret file … Permission denied` | Clé créée par `sudo terrarover keygen` mais pas donnée au service : `sudo chown terrarover:terrarover /etc/terrarover/trp.key` |
+| `[trp] psk_file: cannot read secret file … No such file` | Clé absente : `sudo terrarover keygen --output /etc/terrarover/trp.key` (§ 2 bis) |
+| `[trp.web] key_file: …` ou `[trp.web] cert_file: …` | Certificat ou clé TLS absent, illisible par `terrarover` ou trop ouvert : § 2 bis (`install -m 600 -o terrarover`) |
+| `[trp.web] TLS: …` | Fichier PEM invalide, ou clé et certificat qui ne vont pas ensemble : refaire `mkcert` |
+| `… can be modified by other accounts` | Dossier d'un secret modifiable par le groupe ou les autres : `sudo chmod go-w /etc/terrarover /etc/terrarover/tls` |
+| Le navigateur affiche un avertissement de certificat | Autorité `mkcert` non installée (ou pas activée sur iOS) sur l'appareil ; certificat sans le nom ou l'IP utilisés dans l'URL |
+| Le navigateur se connecte puis est refusé au bout de quelques secondes | Mauvaise clé : l'adresse doit ensuite attendre (1 s doublée jusqu'à 30 s) ; vérifier la clé copiée (`sudo cat /etc/terrarover/trp.key`) |
+| Le client Freenove est refusé | Une session navigateur est ouverte, ou fermée depuis moins de `remote.resume_delay` (30 s) |

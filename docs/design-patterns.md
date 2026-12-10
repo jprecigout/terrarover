@@ -336,7 +336,8 @@ sequenceDiagram
   jamais ; `ChannelObserver` relaie vers un `sync_channel` borné par `try_send` et compte les
   événements perdus. Il y en a **un par adaptateur réseau**, chacun avec son filtre
   (`EventFilter`) : `freenove_events` ne garde que `Telemetry` et `BatteryLow`, seuls utilisés
-  par le protocole Freenove ; le protocole TRP aura le sien (ADR 0015 § 9).
+  par le protocole Freenove ; `trp_events` garde en plus `StateChanged`, `SafetyTripped` et
+  `CommandOutcome` pour la session de commande TRP (ADR 0015 § 9).
 - **Alternatives écartées** : bus d'événements global (Mediator / singleton, interdit par
   `CLAUDE.md` : pas de globales) ; canaux `crossbeam` de diffusion (dépendance supplémentaire
   pour un besoin couvert par un `Vec<Box<dyn RoverObserver>>`) ; scrutation de l'état par les

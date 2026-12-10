@@ -183,6 +183,35 @@ max_frame_rate = 30
 resume_delay = "30s"
 
 # ---------------------------------------------------------------------------
+# Client navigateur : protocole TRP et serveur HTTPS (ADR 0015)
+# ---------------------------------------------------------------------------
+# Désactivé par défaut : il faut d'abord une clé et un certificat
+# (docs/deploiement.md § « Client navigateur »).
+
+[trp]
+enabled = false
+# Clé partagée, en base64, créée par `terrarover keygen --output …` ;
+# mode 600, propriétaire `terrarover` : sinon le rover refuse de démarrer.
+psk_file = "/etc/terrarover/trp.key"
+# Heartbeat du navigateur, perte de lien, homme mort (annoncés au navigateur).
+ping_period = "200ms"
+link_timeout = "1s"
+drive_refresh = "300ms"
+# Durée maximale d'une connexion avant remise de la session (TLS, Noise…).
+handshake_timeout = "2s"
+# Images vidéo par seconde au plus.
+max_frame_rate = 15
+
+[trp.web]
+# Page de pilotage : https://<adresse du rover>:8443/
+address = "0.0.0.0:8443"
+# Certificat et clé privée (PEM), par exemple créés avec mkcert ;
+# la clé privée en mode 600, propriétaire `terrarover`.
+cert_file = "/etc/terrarover/tls/cert.pem"
+key_file = "/etc/terrarover/tls/key.pem"
+max_request_bytes = 8192
+
+# ---------------------------------------------------------------------------
 # Threads (docs/architecture.md § 10) et journalisation
 # ---------------------------------------------------------------------------
 
