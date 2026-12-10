@@ -52,8 +52,8 @@ use crate::web::{NewSession, SessionInbox};
 const NAME: &str = "remote-trp-ctl";
 
 /// Largest number of orders waiting for their outcome; the oldest is
-/// forgotten beyond (its `Outcome` is then never sent, the client treats it
-/// as unknown, ADR 0016).
+/// forgotten beyond (its `Outcome` is then never sent; the page shows the
+/// order without a result, ADR 0016 note 5).
 const MAX_PENDING: usize = 64;
 
 /// What the session must do, returned by [`ControlLogic`].

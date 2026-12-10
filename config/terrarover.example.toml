@@ -191,7 +191,8 @@ resume_delay = "30s"
 [trp]
 enabled = false
 # Clé partagée, en base64, créée par `terrarover keygen --output …` ;
-# mode 600, propriétaire `terrarover` : sinon le rover refuse de démarrer.
+# aucun droit pour le groupe ni les autres (mode 600 conseillé), propriétaire `terrarover` :
+# sinon le rover refuse de démarrer.
 psk_file = "/etc/terrarover/trp.key"
 # Heartbeat du navigateur, perte de lien, homme mort (annoncés au navigateur).
 ping_period = "200ms"

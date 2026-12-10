@@ -4,6 +4,8 @@
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect
 - **Amendé par** : ADR 0014 (détection de la perte de lien du protocole Freenove, couche 2)
+- **Complété par** : ADR 0015 (couche « 2 bis » : lien du client navigateur TRP, homme mort,
+  `SessionGuard` ; `architecture.md` § 9)
 
 ## Contexte
 

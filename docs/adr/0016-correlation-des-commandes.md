@@ -94,6 +94,7 @@ sequenceDiagram
 | 2 | `From<Command>` seul | Ajouts : `Request::correlated(id, command)`, `RequestIds::new()` (`const`), `RequestId::get()`, `PartialOrd`/`Ord` sur `RequestId` | Construction lisible d'une requête corrélée ; allocateur constructible en `static` ; tri dans les tests et les journaux |
 | 3 | `Arc<RequestIds>` injecté à la composition | **Pas encore injecté** : aucun adaptateur n'émet d'identifiant | Sera injecté avec son premier consommateur, `remote::trp` (étape 5 du plan de l'ADR 0015) |
 | 4 | Diffusion vers plusieurs adaptateurs | `ChannelObserver::with_filter(sender, EventFilter)` ; `ChannelObserver::new` garde le filtre Freenove (`freenove_events`) | Un observateur par adaptateur (ADR 0015 § 9) ; le filtre TRP viendra avec TRP |
+| 5 | (2026-12-10) Conséquences : « le client TRP considère un `Outcome` absent au bout de 1 s comme inconnu » | La page n'a **pas** de délai : elle garde ses 64 derniers ordres en attente (`terrarover-pilot-web`, `ControlPilot`), un `Outcome` qui ne vient pas laisse l'ordre sans résultat affiché ; l'état est relu dans `Pong` et la télémétrie | Un délai fixe aurait déclaré « inconnu » un résultat simplement lent ; règle du client : `protocole-trp.md` § 7 |
 
 ## Conséquences
 
@@ -105,7 +106,7 @@ sequenceDiagram
   `ChannelObserver::with_filter`, note de mise en œuvre n° 4).
 - ⚠️ Un `CommandOutcome` peut être perdu si le canal d'événements de l'adaptateur est plein :
   le client TRP considère un `Outcome` absent au bout de 1 s comme « inconnu » et relit l'état
-  dans la télémétrie.
+  dans la télémétrie (remplacé : note de mise en œuvre n° 5, pas de délai dans la page).
 - ⚠️ À mettre à jour dans le même commit que le code : `architecture.md` § 5.7, § 10 (type du
   canal) et § 3.3 n° 11 (`ChannelObserver`), table des threads de
   `crates/terrarover/src/runtime.rs`, `design-patterns.md` (Newtype `RequestId`).
