@@ -300,8 +300,10 @@ pub struct Welcome {
 /// Why the adapter refused an order before it reached the rover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Refusal {
-    /// The command queue is full (never for `Stop` or `EmergencyStop`,
-    /// which are retried).
+    /// The command queue is full or closed. `Stop` and `EmergencyStop` are first
+    /// retried for up to the link timeout: they get this refusal only if the
+    /// queue stays full that long (control loop stalled, left to the core
+    /// watchdog), if the service is stopping, or if the control loop is gone.
     QueueFull,
     /// A value is not acceptable for the rover.
     InvalidValue,

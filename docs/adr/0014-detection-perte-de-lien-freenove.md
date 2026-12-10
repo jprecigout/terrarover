@@ -4,6 +4,8 @@
 - **Date** : 2026-12-07
 - **Décideurs** : software-architect, sur constat de la revue rust-senior-developer
 - **Amende** : ADR 0007 (couche 2) et ADR 0009 (`command_server`, Conséquences)
+- **Complété par** : ADR 0015 (protocole TRP : heartbeat, homme mort et délai de lien de 1 s
+  pour le client navigateur)
 
 ## Contexte
 

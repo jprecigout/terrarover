@@ -1545,7 +1545,8 @@ Défense en profondeur, de la plus fine à la plus grossière (ADR 0007) :
 | Couche | Déclencheur | Action | Où |
 |---|---|---|---|
 | 1. Timeout de commande | `Active(Manual)` sans `Drive` depuis `command_timeout` (5 s par défaut, décision de l'utilisateur, ADR 0014) | `brake()`, → `Idle` | `core::safety::Deadline` |
-| 2. Perte de lien | `LinkLost` (déconnexion, erreur d'E/S, keepalive TCP et `TCP_USER_TIMEOUT` ≈ 5 s, silence > `remote.idle_timeout` 75 s ; réessayée si la file est pleine, ADR 0014) ou rien reçu depuis `link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
+| 2. Perte de lien | `LinkLost` (déconnexion, erreur d'E/S, keepalive TCP et `TCP_USER_TIMEOUT` ≈ 5 s, silence > `remote.idle_timeout` 75 s ; réessayée si la file est pleine, ADR 0014) ou rien reçu depuis `rover.safety.link_timeout` (2 s, si `require_heartbeat`) | `brake()`, → `Idle` | remote + `core::safety` |
+| 2 bis. Lien TRP (client navigateur, ADR 0015 § 5) | Homme mort : conduite non nulle non répétée depuis `trp.drive_refresh` (300 ms) ; délai de lien : aucune trame valide depuis `trp.link_timeout` (1 s) ; trame altérée ou rejouée ; fin de session, panique comprise | `Stop` réessayé (homme mort) ; `LinkLost` mis en file par `SessionGuard` (RAII) avant le `Goodbye` ; `brake()`, → `Idle` | `remote::trp` (`protocole-trp.md` § 8) |
 | 3. Batterie critique | tension filtrée (médiane glissante) < seuil pendant `battery_grace` | `brake()`, → `Halted(BatteryCritical)` | `core::safety` |
 | 4. Watchdog de boucle | battement absent depuis `loop_watchdog_timeout` (250 ms = 5 cycles) | `TripFlag` levé, `EmergencyStop::cut_all()` via un descripteur I²C dédié, répété tant que le drapeau est levé ; `Command::WatchdogTripped` → `Halted(LoopStalled)` | thread superviseur (bin) + `core::safety` + adaptateurs PCA9685 (ADR 0011) |
 | 5. RAII | `Drop` de `Rover` puis de `PcaDrivetrain` (fin normale, panique avec déroulement) | `brake()` puis coupure des canaux moteurs | core + hardware |
@@ -1555,7 +1556,9 @@ Défense en profondeur, de la plus fine à la plus grossière (ADR 0007) :
 **Risque résiduel** : le PCA9685 conserve ses sorties si le Pi plante (noyau figé, coupure du
 Pi seul) ; le watchdog matériel du SoC redémarre le Pi mais ne réinitialise pas le PCA9685, d'où
 `ExecStartPre`. Une coupure réellement indépendante exigerait la broche `OE` du PCA9685 reliée à
-un GPIO (**à vérifier**, `materiel.md` § 10).
+un GPIO (**à vérifier**, `materiel.md` § 10). Un thread de session TRP bloqué sans panique ne
+borne plus par le lien un mode autonome lancé depuis le navigateur ; seul `command_timeout`
+borne la conduite manuelle (ADR 0015, Conséquences).
 
 `panic = "unwind"` est **obligatoire** dans le profil `release` : avec `abort`, aucun `Drop` ne
 s'exécute.
@@ -1772,7 +1775,7 @@ découpé par marqueurs JPEG `FFD8`/`FFD9` dans `RpicamCamera`.
 
 Un fichier TOML unique, lu par le binaire (`terrarover::config::Config`) puis découpé en
 `RoverConfig` (cœur, comportement, section `[rover]`) et `HardwareConfig` (matériel, section
-`[hardware]`), plus les sections propres au binaire `[remote]`, `[runtime]` et `[log]`. Les
+`[hardware]`), plus les sections propres au binaire `[remote]`, `[trp]` (client navigateur, ADR 0015 § 10), `[runtime]` et `[log]`. Les
 valeurs matérielles viennent de `materiel.md`. Les clés sont les noms des champs `serde`, sans
 couche de traduction. Les durées sont des chaînes « entier + unité » (`ns`, `us`, `ms`, `s`),
 par exemple `"500ms"`, `"2s"`, `"10us"` (`core::config::parse_duration`, appliqué par
@@ -1811,7 +1814,7 @@ keepalive_idle = "2s"                                # keepalive TCP (Linux) ; "
 
 [trp]                            # client navigateur (ADR 0015), désactivé par défaut
 enabled = false
-psk_file = "/etc/terrarover/trp.key"                 # mode 600, sinon démarrage refusé
+psk_file = "/etc/terrarover/trp.key"                 # ni groupe ni autres (600), sinon refus
 link_timeout = "1s"
 
 [trp.web]
@@ -1865,8 +1868,9 @@ Remarque sur le client Freenove : il n'émet qu'un ordre à l'appui d'une touche
 relâchement (**vérifié** dans `Client/Main.py`, [protocole-freenove.md](protocole-freenove.md)
 § 6). D'où la valeur par défaut de `rover.safety.command_timeout` : **5 s** (décision de
 l'utilisateur, 2026-12-07) ; une touche maintenue roule au plus 5 s, le relâchement et la perte
-de lien arrêtent le rover. Risque résiduel chiffré : ADR 0014. Un client maison enverra ses
-ordres à 10 Hz et pourra réduire ce délai par configuration.
+de lien arrêtent le rover. Risque résiduel chiffré : ADR 0014. Le client navigateur (TRP)
+répète ses ordres à 10 Hz ; ses délais (homme mort 0,3 s, lien 1 s) sont portés par
+l'adaptateur, et `command_timeout` reste à 5 s pour Freenove (ADR 0015 § 5).
 
 ## 13. Stratégie de test
 
@@ -1886,9 +1890,9 @@ ordres à 10 Hz et pourra réduire ce délai par configuration.
 
 ## 14. Évolutions prévues
 
-- Protocole maison TRP à côté du protocole Freenove : client navigateur servi en HTTPS,
-  WebSocket + Noise `NNpsk0` (clé partagée), heartbeat, homme mort, acquittements, vidéo ;
-  Freenove suspendu pendant une session TRP (ADR 0015). Seule modification du cœur :
-  corrélation des commandes (`Request`, `CommandOutcome`, ADR 0016).
+- Protocole TRP : fait (ADR 0015, `protocole-trp.md`). Restent à mesurer sur le Zero 2 W la
+  charge CPU (TLS + Noise + vidéo) et à essayer la page sur téléphone. Écartée pour la version 1,
+  à rouvrir si besoin : clé par appareil (motifs Noise `IK`/`KK`). Évolution possible : saisie
+  de la clé par QR code.
 - Mode de vision (`DriveMode` recevant des caractéristiques d'image calculées hors du cycle).
 - Navigation (planification) au-dessus des modes : nouveau module du cœur, mêmes ports.

@@ -54,11 +54,70 @@ pub fn decode<M: DeserializeOwned>(bytes: &[u8]) -> Result<Frame<M>, TrpError> {
 mod tests {
     use super::*;
     use crate::wire::{
-        ClientMessage, Event, Line, Permille, Range, ServerMessage, State, Telemetry,
+        Channel, ClientMessage, Event, Hello, Line, Permille, Range, ServerMessage, State,
+        Telemetry, Timing, VersionRange, Welcome,
     };
 
     fn power(value: i16) -> Permille {
         Permille::try_from(value).unwrap()
+    }
+
+    /// The encoding examples of `docs/protocole-trp.md` § 4: a third-party
+    /// client relies on them, so they are part of the contract.
+    #[test]
+    fn documented_encoding_examples_hold() {
+        let hello = Frame {
+            seq: 1,
+            message: ClientMessage::Hello(Hello {
+                versions: VersionRange::CURRENT,
+                channel: Channel::Control,
+                takeover: false,
+            }),
+        };
+        assert_eq!(
+            encode(&hello).unwrap(),
+            [0x01, 0x00, 0x01, 0x01, 0x00, 0x00]
+        );
+        let welcome = Frame {
+            seq: 1,
+            message: ServerMessage::Welcome(Welcome {
+                version: 1,
+                timing: Timing::default(),
+            }),
+        };
+        assert_eq!(
+            encode(&welcome).unwrap(),
+            [0x01, 0x00, 0x01, 0xC8, 0x01, 0xE8, 0x07, 0xAC, 0x02]
+        );
+        let ping = Frame {
+            seq: 2,
+            message: ClientMessage::Ping { client_ms: 42 },
+        };
+        assert_eq!(encode(&ping).unwrap(), [0x02, 0x0B, 0x2A]);
+        let drive = Frame {
+            seq: 5,
+            message: ClientMessage::Drive {
+                throttle: power(-1000),
+                turn: Permille::ZERO,
+            },
+        };
+        // `i16` values are zigzag varints: -1000 → 1999 → `CF 0F`.
+        assert_eq!(encode(&drive).unwrap(), [0x05, 0x01, 0xCF, 0x0F, 0x00]);
+        // A third-party client decodes them too: the bytes read back the same.
+        assert_eq!(
+            decode::<ClientMessage>(&[0x01, 0x00, 0x01, 0x01, 0x00, 0x00]).unwrap(),
+            hello
+        );
+        assert_eq!(
+            decode::<ServerMessage>(&[0x01, 0x00, 0x01, 0xC8, 0x01, 0xE8, 0x07, 0xAC, 0x02])
+                .unwrap(),
+            welcome
+        );
+        assert_eq!(decode::<ClientMessage>(&[0x02, 0x0B, 0x2A]).unwrap(), ping);
+        assert_eq!(
+            decode::<ClientMessage>(&[0x05, 0x01, 0xCF, 0x0F, 0x00]).unwrap(),
+            drive
+        );
     }
 
     #[test]

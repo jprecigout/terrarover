@@ -115,7 +115,8 @@ Options de `scripts/deploy.sh` :
 
 Le rover peut être piloté depuis un navigateur (PC ou téléphone) par HTTPS, avec une clé partagée.
 Désactivé par défaut (`[trp] enabled = false`), il demande une préparation unique : une clé, un
-certificat, et l'autorité de certification installée sur chaque appareil.
+certificat, et l'autorité de certification installée sur chaque appareil. Description du
+protocole : [protocole-trp.md](protocole-trp.md).
 
 ### Clé partagée
 
