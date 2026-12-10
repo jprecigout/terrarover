@@ -289,8 +289,10 @@ stateDiagram-v2
   - `control::DriveStream` : flux de conduite (`Disarmed` → `Armed` → `Driving`), avec la règle
     « commandes au repos d'abord » : après l'ouverture, un `Stop`, un arrêt d'urgence ou un mode
     autonome, ainsi que lorsque le rover quitte lui-même la conduite manuelle (arrêt de sûreté,
-    `Halted`), aucune conduite n'est envoyée avant un relâchement. Deux champs (`armed`,
-    `current`) suffisent ; les transitions sont testées sur `Millis` simulé.
+    `Halted`), aucune conduite n'est envoyée avant un relâchement. Même règle quand un ordre
+    tenu n'a pas été répété depuis plus que l'homme mort du rover (page figée : « conduite
+    périmée », ADR 0015 note 50). Deux champs portent l'état (`armed`, `current`) ; les autres
+    sont du temps et de la configuration. Les transitions sont testées sur `Millis` simulé.
 
 ```mermaid
 stateDiagram-v2
@@ -308,7 +310,7 @@ stateDiagram-v2
         Armed --> Driving : conduite ≠ 0 (envoyée)
         Driving --> Driving : répétée toutes les 100 ms
         Driving --> Armed : conduite (0, 0) (envoyée une fois)
-        Driving --> Disarmed : Stop, arrêt d'urgence, mode autonome, arrêt du rover
+        Driving --> Disarmed : Stop, arrêt d'urgence, mode autonome, arrêt du rover, conduite périmée
         Armed --> Disarmed : Stop, arrêt d'urgence, mode autonome, arrêt du rover
     }
 ```
