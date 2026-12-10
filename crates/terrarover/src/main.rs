@@ -3,6 +3,7 @@
 //! ```text
 //! terrarover run [--config PATH] [--sim] [--no-banner]   drive the rover (or the simulation)
 //! terrarover stop [--config PATH]                       cut every PCA9685 output and exit
+//! terrarover keygen [--output PATH [--force]]            new key of the browser client
 //! terrarover --help | --version
 //! ```
 //!
@@ -14,6 +15,9 @@
 //! `ExecStopPost`, safety layer 7 of ADR 0007): it writes `ALL_LED_OFF_H`
 //! through its own I²C descriptor, whatever state the main process left the
 //! board in.
+//!
+//! `keygen` draws the pre-shared key of the browser client (ADR 0015 § 3):
+//! printed in base64, or written to a new file readable by its owner only.
 //!
 //! `run` and `--help` start with the banner of [`terrarover::banner`] (ASCII
 //! art on a terminal, a single line otherwise); `stop` never shows it, its
@@ -37,11 +41,14 @@ const USAGE: &str = "\
 Usage:
   terrarover run [--config PATH] [--sim] [--no-banner]
   terrarover stop [--config PATH]
+  terrarover keygen [--output PATH [--force]]
   terrarover --help | --version
 
 Subcommands:
-  run    Drive the rover until SIGINT or SIGTERM.
-  stop   Cut every PCA9685 output (motors and servos) and exit.
+  run     Drive the rover until SIGINT or SIGTERM.
+  stop    Cut every PCA9685 output (motors and servos) and exit.
+  keygen  Draw a new pre-shared key for the browser client (TRP): printed
+          in base64, or written to PATH with mode 600.
 
 Options:
   -c, --config PATH  Configuration file (default /etc/terrarover/terrarover.toml;
@@ -51,6 +58,9 @@ Options:
                      (builds with the `sim` feature only).
       --no-banner    Do not print the start-up banner of `run` (a single
                      \"starting\" log line is written instead).
+  -o, --output PATH  (keygen) Write the key to PATH instead of printing it;
+                     refused if PATH exists, unless --force.
+      --force        (keygen) Overwrite PATH.
   -h, --help         Print this help.
   -V, --version      Print the version.
 
@@ -74,6 +84,13 @@ enum Cli {
         /// `--config`.
         config: Option<PathBuf>,
     },
+    /// `keygen`.
+    Keygen {
+        /// `--output`.
+        output: Option<PathBuf>,
+        /// `--force`.
+        force: bool,
+    },
     /// `--help`.
     Help,
     /// `--version`.
@@ -89,6 +106,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, lexopt::E
     let mut config = None;
     let mut sim = false;
     let mut banner = true;
+    let mut output = None;
+    let mut force = false;
     while let Some(arg) = parser.next()? {
         match arg {
             Short('h') | Long("help") => return Ok(Cli::Help),
@@ -96,11 +115,22 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, lexopt::E
             Short('c') | Long("config") => config = Some(PathBuf::from(parser.value()?)),
             Long("sim") => sim = true,
             Long("no-banner") => banner = false,
+            Short('o') | Long("output") => output = Some(PathBuf::from(parser.value()?)),
+            Long("force") => force = true,
             Value(value) if subcommand.is_none() => subcommand = Some(value.string()?),
             _ => return Err(arg.unexpected()),
         }
     }
+    let keygen = subcommand.as_deref() == Some("keygen");
+    if !keygen && (output.is_some() || force) {
+        return Err("--output and --force are only valid with `keygen`".into());
+    }
     match subcommand.as_deref() {
+        Some("keygen") if config.is_some() || sim || !banner => {
+            Err("`keygen` takes only --output and --force".into())
+        }
+        Some("keygen") if force && output.is_none() => Err("--force needs --output".into()),
+        Some("keygen") => Ok(Cli::Keygen { output, force }),
         Some("run") => Ok(Cli::Run {
             config,
             sim,
@@ -110,7 +140,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Cli, lexopt::E
         Some("stop") if !banner => Err("--no-banner is only valid with `run`".into()),
         Some("stop") => Ok(Cli::Stop { config }),
         Some(other) => Err(format!("unknown subcommand `{other}`").into()),
-        None => Err("missing subcommand (`run` or `stop`)".into()),
+        None => Err("missing subcommand (`run`, `stop` or `keygen`)".into()),
     }
 }
 
@@ -140,6 +170,7 @@ fn main() -> ExitCode {
             banner,
         } => run(config.as_deref(), sim, banner),
         Cli::Stop { config } => stop(config.as_deref()),
+        Cli::Keygen { output, force } => keygen(output.as_deref(), force),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -241,6 +272,26 @@ const NO_SIM_SUPPORT: &str = "this build has no simulation support: rebuild with
 fn run_sim(_config: &Config, _signals: &mut SignalHandler) -> anyhow::Result<()> {
     // Unreachable in practice: `run` refuses `--sim` before getting here.
     anyhow::bail!(NO_SIM_SUPPORT)
+}
+
+/// `keygen`: draws a pre-shared key for the browser client (ADR 0015 § 3).
+///
+/// Without `--output`, the key is printed (to be typed in the browser or
+/// redirected by the operator); with it, written to a new file with mode 600.
+fn keygen(output: Option<&Path>, force: bool) -> anyhow::Result<()> {
+    let psk = terrarover::secrets::generate_psk()?;
+    match output {
+        None => println!("{}", psk.to_base64().as_str()),
+        Some(path) => {
+            terrarover::secrets::write_psk(path, &psk, force)?;
+            println!(
+                "key written to {} (mode 600): give it to the service account \
+                 (`chown terrarover:terrarover`), and paste its content in the browser",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `stop`: cut every PCA9685 output from a fresh process.
@@ -406,6 +457,20 @@ mod tests {
         );
         assert_eq!(parse(&["run", "--help"]), Ok(Cli::Help));
         assert_eq!(parse(&["-V"]), Ok(Cli::Version));
+        assert_eq!(
+            parse(&["keygen"]),
+            Ok(Cli::Keygen {
+                output: None,
+                force: false
+            })
+        );
+        assert_eq!(
+            parse(&["keygen", "-o", "k.key", "--force"]),
+            Ok(Cli::Keygen {
+                output: Some("k.key".into()),
+                force: true
+            })
+        );
     }
 
     #[test]
@@ -417,6 +482,9 @@ mod tests {
         assert!(parse(&["run", "--speed"]).is_err());
         assert!(parse(&["stop", "--sim"]).is_err());
         assert!(parse(&["stop", "--no-banner"]).is_err());
+        assert!(parse(&["run", "--output", "k.key"]).is_err());
+        assert!(parse(&["keygen", "--force"]).is_err());
+        assert!(parse(&["keygen", "--config", "a.toml"]).is_err());
     }
 
     #[test]

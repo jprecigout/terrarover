@@ -7,6 +7,9 @@
 //! | `supervisor` | [`Supervisor`]: loop watchdog, repeated cut-off while the [`TripFlag`] is raised | `Arc<Heartbeat>`, `Arc<TripFlag>`, `Arc<dyn EmergencyStop>`, `SyncSender<Request>` |
 //! | `remote-cmd` | Freenove command server | `SyncSender<Request>`, `Receiver<RoverEvent>`, `Arc<RemoteArbiter>` (suspended while a TRP session drives) |
 //! | `remote-video` | Freenove video server | `Arc<SharedCamera>` (camera shared with the TRP video session), `Arc<RemoteArbiter>` |
+//! | `remote-web` | HTTPS server of the browser client (`[trp]`, ADR 0015): TLS, pilot page, Noise handshake | `SessionQueue` ×2 |
+//! | `remote-trp-ctl` | TRP control session | `SessionInbox`, `SyncSender<Request>`, `Receiver<RoverEvent>` (own filter), `Arc<RemoteArbiter>`, `Arc<RequestIds>` |
+//! | `remote-trp-video` | TRP video session | `SessionInbox`, `Arc<SharedCamera>` |
 //!
 //! Every queue is bounded (`sync_channel`) and every producer uses
 //! `try_send`, so the control loop never waits for the network. The command
@@ -33,17 +36,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, anyhow};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
-use terrarover_core::command::{Command, Request};
-use terrarover_core::event::{IndicatorObserver, IndicatorPorts, RoverObserver};
+use terrarover_core::command::{Command, Request, RequestIds};
+use terrarover_core::event::{IndicatorObserver, IndicatorPorts, RoverEvent, RoverObserver};
 use terrarover_core::ports::{Camera, CameraSettings, Clock, EmergencyStop};
 use terrarover_core::safety::{Heartbeat, LoopWatchdog, TripFlag};
 use terrarover_core::state::{HaltReason, RoverState};
 use terrarover_core::{Rover, RoverPorts};
 use terrarover_remote::freenove::{FreenoveRemoteServer, VideoServer, VideoServerConfig};
+use terrarover_remote::trp::{TrpControlServer, TrpControlSetup, TrpVideoServer, TrpVideoSetup};
+use terrarover_remote::web::{
+    StaticSite, TlsServerConfig, WebServer, WebSetup, session_queue, tls_config_from_pem,
+};
 use terrarover_remote::{RemoteArbiter, ServerHandle, SharedCamera};
+use terrarover_trp::Psk;
 
 use crate::config::Config;
-use crate::observers::{ChannelObserver, LogObserver};
+use crate::observers::{ChannelObserver, LogObserver, trp_events};
 
 /// Everything a composition (hardware or simulation) hands to the runtime.
 pub struct RuntimeParts {
@@ -88,7 +96,11 @@ pub struct Runtime {
     video: Option<ServerHandle>,
     trip_flag: Arc<TripFlag>,
     heartbeat: Arc<Heartbeat>,
-    dropped_events: Option<Arc<AtomicU64>>,
+    /// Events lost per network adapter (queue full), logged at shutdown.
+    dropped_events: Vec<(&'static str, Arc<AtomicU64>)>,
+    /// Browser client threads (`remote-web`, `remote-trp-ctl`,
+    /// `remote-trp-video`), empty when `[trp]` is disabled.
+    trp: Vec<ServerHandle>,
     shutdown_sent: bool,
     shutdown_timeout: Duration,
     stopped: bool,
@@ -101,6 +113,7 @@ impl std::fmt::Debug for Runtime {
         f.debug_struct("Runtime")
             .field("command_addr", &self.command_addr())
             .field("video_addr", &self.video_addr())
+            .field("web_addr", &self.web_addr())
             .field("stopped", &self.stopped)
             .finish_non_exhaustive()
     }
@@ -119,6 +132,13 @@ impl Runtime {
         // From here on, any early return cuts the outputs.
         let cut_off = CutOffGuard(Arc::clone(&emergency));
         let period = config.rover.control.period;
+        // Secrets first: a missing or too open key, or an invalid
+        // certificate, stops the start-up before any thread exists.
+        let trp_secrets = if config.trp.enabled {
+            Some(load_trp_secrets(&config.trp)?)
+        } else {
+            None
+        };
 
         let mut rover =
             Rover::new(parts.rover, config.rover.clone()).context("rover initialisation failed")?;
@@ -129,9 +149,15 @@ impl Runtime {
         }
 
         let (commands, command_rx) = sync_channel(config.runtime.command_queue);
-        let mut dropped_events = None;
-        // Shared by the Freenove servers and, later, the TRP adapter
-        // (ADR 0015 § 7): one decides which protocol may drive.
+        let mut dropped_events = Vec::new();
+        // One camera, shared by the Freenove and TRP video servers: it runs
+        // while at least one of them streams (ADR 0015 § 8).
+        let camera = parts
+            .camera
+            .as_ref()
+            .map(|camera| Arc::new(SharedCamera::new(Arc::clone(camera))));
+        // Shared by the Freenove servers and the TRP adapter (ADR 0015 § 7):
+        // one decides which protocol may drive.
         let arbiter = Arc::new(RemoteArbiter::new(
             Arc::clone(&clock),
             config.remote.resume_delay,
@@ -139,7 +165,7 @@ impl Runtime {
         let remote = if config.remote.enabled {
             let (event_tx, event_rx) = sync_channel(config.runtime.event_queue);
             let relay = ChannelObserver::new(event_tx);
-            dropped_events = Some(relay.dropped());
+            dropped_events.push(("freenove", relay.dropped()));
             rover.subscribe(Box::new(relay));
             // The servers poll at the control period: same reaction time
             // to a stop request as the control loop.
@@ -153,13 +179,13 @@ impl Runtime {
             None
         };
         let video = match (
-            &parts.camera,
+            &camera,
             config.remote.enabled && config.remote.video_enabled,
         ) {
             (Some(camera), true) => {
                 let server = VideoServer::bind(
                     config.remote.video_address,
-                    Arc::new(SharedCamera::new(Arc::clone(camera))),
+                    Arc::clone(camera),
                     VideoServerConfig {
                         max_frame_rate: config.remote.max_frame_rate,
                         poll_interval: period,
@@ -171,6 +197,29 @@ impl Runtime {
                 Some(server.spawn()?)
             }
             _ => None,
+        };
+
+        // One allocator, for every adapter that correlates its requests
+        // (ADR 0016); today the TRP control session only.
+        let request_ids = Arc::new(RequestIds::new());
+        let trp = if let Some(secrets) = trp_secrets {
+            let (event_tx, event_rx) = sync_channel(config.runtime.event_queue);
+            let relay = ChannelObserver::with_filter(event_tx, trp_events);
+            dropped_events.push(("trp", relay.dropped()));
+            rover.subscribe(Box::new(relay));
+            start_trp(TrpParts {
+                config,
+                secrets,
+                ids: request_ids,
+                commands: commands.clone(),
+                events: event_rx,
+                arbiter: Arc::clone(&arbiter),
+                camera: camera.clone(),
+                capture: parts.capture.clone(),
+                clock: Arc::clone(&clock),
+            })?
+        } else {
+            Vec::new()
         };
 
         let heartbeat = Arc::new(Heartbeat::new());
@@ -210,6 +259,7 @@ impl Runtime {
             supervisor: Some(supervisor),
             remote,
             video,
+            trp,
             trip_flag: parts.trip_flag,
             heartbeat,
             dropped_events,
@@ -221,6 +271,7 @@ impl Runtime {
         tracing::info!(
             command = ?runtime.command_addr(),
             video = ?runtime.video_addr(),
+            web = ?runtime.web_addr(),
             "runtime started"
         );
         Ok(runtime)
@@ -242,6 +293,12 @@ impl Runtime {
     #[must_use]
     pub fn video_addr(&self) -> Option<SocketAddr> {
         self.video.as_ref().map(ServerHandle::local_addr)
+    }
+
+    /// Address of the HTTPS server of the browser client, if running.
+    #[must_use]
+    pub fn web_addr(&self) -> Option<SocketAddr> {
+        self.trp.first().map(ServerHandle::local_addr)
     }
 
     /// Flag raised by the loop watchdog.
@@ -324,18 +381,30 @@ impl Runtime {
                 errors.push(error.to_string());
             }
         }
-        for server in [self.remote.take(), self.video.take()]
+        let servers: Vec<ServerHandle> = [self.remote.take(), self.video.take()]
             .into_iter()
             .flatten()
-        {
+            .chain(std::mem::take(&mut self.trp))
+            .collect();
+        // Every server is asked first, then joined: their last writes (a
+        // goodbye to a dead peer, a handshake in progress) overlap instead
+        // of adding up against the systemd stop timeout.
+        for server in &servers {
+            server.request_stop();
+        }
+        for server in servers {
             if let Err(error) = server.join() {
                 errors.push(error.to_string());
             }
         }
-        if let Some(dropped) = &self.dropped_events {
+        for (adapter, dropped) in &self.dropped_events {
             let dropped = dropped.load(Ordering::Relaxed);
             if dropped > 0 {
-                tracing::info!(dropped, "events not relayed to the network (queue full)");
+                tracing::info!(
+                    adapter,
+                    dropped,
+                    "events not relayed to the network (queue full)"
+                );
             }
         }
         tracing::info!("runtime stopped");
@@ -656,6 +725,112 @@ impl Drop for CutOffGuard {
     fn drop(&mut self) {
         self.cut();
     }
+}
+
+/// Key and TLS configuration of the browser client, read before any thread.
+struct TrpSecrets {
+    psk: Psk,
+    tls: Arc<TlsServerConfig>,
+}
+
+/// Reads the secrets of `[trp]`: each secret file is opened once, checked
+/// (mode 600, folder not writable by others) and read from that descriptor
+/// into memory erased after use (`crate::secrets`).
+fn load_trp_secrets(trp: &crate::config::TrpConfig) -> anyhow::Result<TrpSecrets> {
+    let psk = crate::secrets::load_psk(&trp.psk_file).context("[trp] psk_file")?;
+    let key = crate::secrets::read_private(&trp.web.key_file).context("[trp.web] key_file")?;
+    // The certificate is public: an ordinary read.
+    let certificate = std::fs::read(&trp.web.cert_file).with_context(|| {
+        format!(
+            "[trp.web] cert_file: cannot read {}",
+            trp.web.cert_file.display()
+        )
+    })?;
+    let tls = tls_config_from_pem(&certificate, &key).context("[trp.web] TLS")?;
+    Ok(TrpSecrets { psk, tls })
+}
+
+/// What the browser client threads need (ADR 0015 § 9).
+struct TrpParts<'a> {
+    config: &'a Config,
+    secrets: TrpSecrets,
+    ids: Arc<RequestIds>,
+    commands: SyncSender<Request>,
+    events: Receiver<RoverEvent>,
+    arbiter: Arc<RemoteArbiter>,
+    camera: Option<Arc<SharedCamera>>,
+    capture: CameraSettings,
+    clock: Arc<dyn Clock>,
+}
+
+/// Starts `remote-web`, `remote-trp-ctl` and, with a camera,
+/// `remote-trp-video`; the web server comes first in the returned list.
+fn start_trp(parts: TrpParts<'_>) -> anyhow::Result<Vec<ServerHandle>> {
+    let TrpParts {
+        config,
+        secrets,
+        ids,
+        commands,
+        events,
+        arbiter,
+        camera,
+        capture,
+        clock,
+    } = parts;
+    let trp = &config.trp;
+    let TrpSecrets { psk, tls } = secrets;
+    let (control_queue, control_inbox) = session_queue();
+    let (video_queue, video_inbox) = session_queue();
+    let web = WebServer::bind(
+        trp.web.address,
+        WebSetup {
+            tls,
+            psk,
+            // The pilot page of step 7 replaces it (ADR 0015 plan).
+            site: StaticSite::placeholder(),
+            control: control_queue,
+            video: video_queue,
+            clock: Arc::clone(&clock),
+        },
+        trp.web_server(),
+    )
+    .context("[trp.web] address")?;
+    let address = web.local_addr();
+    let mut handles = vec![web.spawn()?];
+    handles.push(
+        TrpControlServer::new(
+            TrpControlSetup {
+                address,
+                inbox: control_inbox,
+                commands,
+                events,
+                arbiter,
+                ids,
+                clock: Arc::clone(&clock),
+            },
+            trp.session(),
+        )
+        .spawn()?,
+    );
+    // Without a camera, the video inbox is dropped: video sessions are
+    // refused with `Goodbye(Shutdown)`.
+    if let Some(camera) = camera {
+        handles.push(
+            TrpVideoServer::new(
+                TrpVideoSetup {
+                    address,
+                    inbox: video_inbox,
+                    camera,
+                    capture,
+                    max_frame_rate: trp.max_frame_rate,
+                    clock,
+                },
+                trp.session(),
+            )
+            .spawn()?,
+        );
+    }
+    Ok(handles)
 }
 
 #[cfg(test)]

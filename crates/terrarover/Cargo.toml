@@ -18,6 +18,9 @@ terrarover-core = { workspace = true, features = ["serde"] }
 terrarover-hardware = { workspace = true, features = ["serde"] }
 terrarover-remote.workspace = true
 terrarover-sim = { workspace = true, optional = true }
+# Pre-shared key of the browser client (ADR 0015 § 3).
+terrarover-trp.workspace = true
+getrandom.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 toml.workspace = true
@@ -31,6 +34,18 @@ tracing-subscriber.workspace = true
 terrarover-hardware = { workspace = true, features = ["linux", "serde"] }
 linux-embedded-hal.workspace = true
 
+[dev-dependencies]
+# Self-signed certificate of the end-to-end TRP test.
+rcgen.workspace = true
+# TLS and WebSocket client of the end-to-end TRP test.
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tungstenite.workspace = true
+
 [[test]]
 name = "runtime_sim"
+required-features = ["sim"]
+
+[[test]]
+name = "runtime_trp"
 required-features = ["sim"]

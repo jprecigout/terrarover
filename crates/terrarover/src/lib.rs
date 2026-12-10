@@ -12,6 +12,7 @@
 //! | [`banner`] | Start-up banner, version line, colour/terminal rules ([`banner::Presentation`]) |
 //! | [`config`] | TOML configuration file ([`config::Config`]) |
 //! | [`runtime`] | Threads, channels, [`runtime::Supervisor`], [`runtime::SignalHandler`], ordered shutdown |
+//! | [`secrets`] | TRP key file and TLS private key: permission check, generation (`keygen`) |
 //! | [`observers`] | [`observers::LogObserver`], [`observers::ChannelObserver`] (one per network adapter, with its [`observers::EventFilter`]) |
 //! | `sim` | Simulated composition and real-time clock pump (feature `sim`) |
 //!
@@ -25,5 +26,6 @@ pub mod banner;
 pub mod config;
 pub mod observers;
 pub mod runtime;
+pub mod secrets;
 #[cfg(feature = "sim")]
 pub mod sim;

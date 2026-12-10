@@ -3,7 +3,8 @@
 //! One file, split into the configurations of each crate without any
 //! translation layer: the keys are the `serde` field names of
 //! [`RoverConfig`] (section `[rover]`), [`HardwareConfig`] (`[hardware]`)
-//! and of the binary's own sections (`[remote]`, `[runtime]`, `[log]`).
+//! and of the binary's own sections (`[remote]`, `[trp]`, `[runtime]`,
+//! `[log]`).
 //! Every key may be omitted and takes its default value, except
 //! `hardware.board.pcb_version`, required when the real hardware is used.
 //!
@@ -17,7 +18,7 @@
 //! `config/terrarover.example.toml`.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
@@ -27,6 +28,9 @@ use terrarover_hardware::HardwareConfig;
 use terrarover_remote::freenove::{
     CommandServerConfig, DEFAULT_COMMAND_PORT, DEFAULT_VIDEO_PORT, TcpKeepalive, VideoServerConfig,
 };
+use terrarover_remote::trp::TrpSessionConfig;
+use terrarover_remote::web::WebServerConfig;
+use terrarover_trp::wire::Timing;
 
 /// Default location of the configuration file on the rover.
 pub const DEFAULT_PATH: &str = "/etc/terrarover/terrarover.toml";
@@ -39,8 +43,10 @@ pub struct Config {
     pub rover: RoverConfig,
     /// Hardware description; required unless running with `--sim`.
     pub hardware: Option<HardwareConfig>,
-    /// Network servers.
+    /// Network servers of the Freenove protocol.
     pub remote: RemoteConfig,
+    /// Browser client: TRP protocol and its HTTPS server (ADR 0015).
+    pub trp: TrpConfig,
     /// Threads and loop watchdog.
     pub runtime: RuntimeConfig,
     /// Logging.
@@ -55,6 +61,7 @@ impl Config {
     pub fn simulation() -> Self {
         Self {
             remote: RemoteConfig::local_only(),
+            trp: TrpConfig::local_only(),
             ..Self::default()
         }
     }
@@ -92,6 +99,7 @@ impl Config {
             hardware.validate().context("[hardware]")?;
         }
         self.remote.validate().context("[remote]")?;
+        self.trp.validate().context("[trp]")?;
         self.runtime.validate(&self.rover).context("[runtime]")?;
         Ok(())
     }
@@ -238,6 +246,171 @@ impl RemoteConfig {
     }
 }
 
+/// Default port of the HTTPS server of the browser client.
+pub const DEFAULT_TRP_PORT: u16 = 8443;
+
+/// Browser client: TRP protocol and its HTTPS server (ADR 0015 § 10).
+///
+/// Off by default: it needs a key and a certificate, provisioned once
+/// (`terrarover keygen`, `mkcert`, `docs/deploiement.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrpConfig {
+    /// Start the HTTPS server and the TRP session threads.
+    pub enabled: bool,
+    /// Pre-shared key file (base64, mode 600, owned by the service account).
+    pub psk_file: PathBuf,
+    /// Period of the browser heartbeat, announced in `Welcome`.
+    #[serde(with = "terrarover_core::config::duration_format")]
+    pub ping_period: Duration,
+    /// Silence after which a session is closed and the rover stopped.
+    #[serde(with = "terrarover_core::config::duration_format")]
+    pub link_timeout: Duration,
+    /// Largest gap between two drive orders before the dead-man stop.
+    #[serde(with = "terrarover_core::config::duration_format")]
+    pub drive_refresh: Duration,
+    /// Longest time to handle one connection, from accept to the session
+    /// handoff (TLS, request, Noise, `Hello`).
+    #[serde(with = "terrarover_core::config::duration_format")]
+    pub handshake_timeout: Duration,
+    /// Highest number of video images sent per second.
+    pub max_frame_rate: u32,
+    /// HTTPS server.
+    pub web: TrpWebConfig,
+}
+
+/// HTTPS server of the browser client (section `[trp.web]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrpWebConfig {
+    /// Listening address.
+    pub address: SocketAddr,
+    /// Certificate chain (PEM), e.g. made with `mkcert`.
+    pub cert_file: PathBuf,
+    /// Private key of the certificate (PEM, mode 600).
+    pub key_file: PathBuf,
+    /// Largest HTTP request head, in bytes.
+    pub max_request_bytes: usize,
+}
+
+impl Default for TrpConfig {
+    /// Values of ADR 0015 § 5 and § 10.
+    fn default() -> Self {
+        let timing = Timing::default();
+        let web = WebServerConfig::default();
+        Self {
+            enabled: false,
+            psk_file: PathBuf::from("/etc/terrarover/trp.key"),
+            ping_period: Duration::from_millis(u64::from(timing.ping_period_ms)),
+            link_timeout: Duration::from_millis(u64::from(timing.link_timeout_ms)),
+            drive_refresh: Duration::from_millis(u64::from(timing.drive_refresh_ms)),
+            handshake_timeout: web.handshake_timeout,
+            max_frame_rate: 15,
+            web: TrpWebConfig::default(),
+        }
+    }
+}
+
+impl Default for TrpWebConfig {
+    fn default() -> Self {
+        Self {
+            // Every interface, like the Freenove servers: the browser runs on
+            // another device of the local network.
+            address: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_TRP_PORT)),
+            cert_file: PathBuf::from("/etc/terrarover/tls/cert.pem"),
+            key_file: PathBuf::from("/etc/terrarover/tls/key.pem"),
+            max_request_bytes: WebServerConfig::default().max_request_bytes,
+        }
+    }
+}
+
+/// Largest duration announced in `Welcome` (milliseconds on a `u16`).
+const MAX_TIMING: Duration = Duration::from_millis(u16::MAX as u64);
+
+/// Milliseconds of a duration checked by [`TrpConfig::validate`].
+fn timing_ms(duration: Duration) -> u16 {
+    // Validated to be at most `MAX_TIMING`: saturation never happens.
+    u16::try_from(duration.as_millis()).unwrap_or(u16::MAX)
+}
+
+impl TrpConfig {
+    /// The HTTPS server on loopback only (simulation without `--config`).
+    #[must_use]
+    pub fn local_only() -> Self {
+        Self {
+            web: TrpWebConfig {
+                address: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, DEFAULT_TRP_PORT)),
+                ..TrpWebConfig::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        for (name, value) in [
+            ("ping_period", self.ping_period),
+            ("link_timeout", self.link_timeout),
+            ("drive_refresh", self.drive_refresh),
+        ] {
+            ensure!(
+                Duration::from_millis(1) <= value && value <= MAX_TIMING,
+                "{name} must be within 1ms..=65535ms (sent to the browser in milliseconds)"
+            );
+        }
+        // Several heartbeats must fit in the link timeout, or a single late
+        // packet would close the session.
+        ensure!(
+            self.ping_period * 2 <= self.link_timeout,
+            "ping_period must be at most half of link_timeout"
+        );
+        // One connection at a time: a long handshake timeout lets a slow
+        // client hold the web server that long.
+        ensure!(
+            Duration::from_millis(1) <= self.handshake_timeout
+                && self.handshake_timeout <= Duration::from_secs(30),
+            "handshake_timeout must be within 1ms..=30s"
+        );
+        ensure!(
+            (1..=60).contains(&self.max_frame_rate),
+            "max_frame_rate must be within 1..=60"
+        );
+        ensure!(
+            (1024..=64 * 1024).contains(&self.web.max_request_bytes),
+            "web.max_request_bytes must be within 1024..=65536"
+        );
+        Ok(())
+    }
+
+    /// Timing announced in `Welcome` and enforced by the sessions.
+    #[must_use]
+    pub fn timing(&self) -> Timing {
+        Timing {
+            ping_period_ms: timing_ms(self.ping_period),
+            link_timeout_ms: timing_ms(self.link_timeout),
+            drive_refresh_ms: timing_ms(self.drive_refresh),
+        }
+    }
+
+    /// Settings of the session threads.
+    #[must_use]
+    pub fn session(&self) -> TrpSessionConfig {
+        TrpSessionConfig {
+            timing: self.timing(),
+            ..TrpSessionConfig::default()
+        }
+    }
+
+    /// Settings of the HTTPS server.
+    #[must_use]
+    pub fn web_server(&self) -> WebServerConfig {
+        WebServerConfig {
+            handshake_timeout: self.handshake_timeout,
+            max_request_bytes: self.web.max_request_bytes,
+            ..WebServerConfig::default()
+        }
+    }
+}
+
 /// Threads of the runtime (`docs/architecture.md` § 10).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -327,6 +500,7 @@ mod tests {
             Some(HardwareConfig::freenove(PcbVersion::V1))
         );
         assert_eq!(config.remote, RemoteConfig::default());
+        assert_eq!(config.trp, TrpConfig::default());
         assert_eq!(config.runtime, RuntimeConfig::default());
         assert_eq!(config.log, LogConfig::default());
     }
@@ -487,10 +661,41 @@ mod tests {
         assert_eq!(
             Config {
                 remote: RemoteConfig::default(),
+                trp: TrpConfig::default(),
                 ..config
             },
             Config::default()
         );
+    }
+
+    #[test]
+    fn trp_section_is_read_and_checked() {
+        let config = Config::from_toml(
+            "[trp]\nenabled = true\nlink_timeout = \"2s\"\n[trp.web]\naddress = \"127.0.0.1:9443\"\n",
+        )
+        .unwrap();
+        assert!(config.trp.enabled);
+        assert_eq!(config.trp.timing().link_timeout_ms, 2_000);
+        assert_eq!(config.trp.web.address.port(), 9443);
+        assert_eq!(config.trp.session().timing, config.trp.timing());
+        for bad in [
+            "[trp]\nlink_timeout = \"70s\"\n",
+            "[trp]\nping_period = \"600ms\"\n",
+            "[trp]\ndrive_refresh = \"0s\"\n",
+            "[trp]\nmax_frame_rate = 0\n",
+            "[trp]\nhandshake_timeout = \"1h\"\n",
+            "[trp.web]\nmax_request_bytes = 1000000\n",
+            "[trp.web]\nmax_request_bytes = 10\n",
+            "[trp]\nunknown = 1\n",
+        ] {
+            assert!(Config::from_toml(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trp_is_off_by_default_and_local_in_simulation() {
+        assert!(!Config::default().trp.enabled);
+        assert!(Config::simulation().trp.web.address.ip().is_loopback());
     }
 
     #[test]

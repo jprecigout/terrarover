@@ -68,6 +68,10 @@ pub use site::{StaticFile, StaticSite};
 /// Thread name, also used in log records.
 const NAME: &str = "remote-web";
 
+/// TLS configuration of the server ([`load_tls`], [`tls_config_from_pem`]),
+/// named here so that the composition root needs no `rustls` dependency.
+pub type TlsServerConfig = ServerConfig;
+
 /// TLS stream of an accepted client, over a [`DeadlineStream`].
 pub type TlsStream = StreamOwned<ServerConnection, DeadlineStream>;
 
@@ -135,6 +139,29 @@ pub fn load_tls(cert_file: &Path, key_file: &Path) -> Result<Arc<ServerConfig>, 
             source,
         })?;
     let key = PrivateKeyDer::from_pem_file(key_file).map_err(|source| TlsSetupError::Pem {
+        what: "private key",
+        source,
+    })?;
+    tls_config(certificates, key)
+}
+
+/// Builds the TLS configuration from PEM contents already read (certificate
+/// chain, then private key): the caller reads each file once, from the very
+/// descriptor it checked, rather than letting this function reopen a path.
+///
+/// # Errors
+/// [`TlsSetupError`] if the PEM is invalid or `rustls` refuses it.
+pub fn tls_config_from_pem(
+    certificate_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<ServerConfig>, TlsSetupError> {
+    let certificates = CertificateDer::pem_slice_iter(certificate_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| TlsSetupError::Pem {
+            what: "certificate",
+            source,
+        })?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem).map_err(|source| TlsSetupError::Pem {
         what: "private key",
         source,
     })?;

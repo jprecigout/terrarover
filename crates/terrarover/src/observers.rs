@@ -64,6 +64,20 @@ pub fn freenove_events(event: &RoverEvent) -> bool {
     matches!(event, RoverEvent::Telemetry(_) | RoverEvent::BatteryLow(_))
 }
 
+/// Events used by the TRP control session (ADR 0015 § 4): state changes,
+/// telemetry, safety trips, battery alerts and request outcomes (ADR 0016).
+#[must_use]
+pub fn trp_events(event: &RoverEvent) -> bool {
+    matches!(
+        event,
+        RoverEvent::StateChanged { .. }
+            | RoverEvent::Telemetry(_)
+            | RoverEvent::SafetyTripped(_)
+            | RoverEvent::BatteryLow(_)
+            | RoverEvent::CommandOutcome { .. }
+    )
+}
+
 /// Relays rover events to one network thread without blocking.
 ///
 /// Observer pattern (concrete observer). Each network adapter gets its own
