@@ -41,6 +41,9 @@ rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 tungstenite.workspace = true
+# Session logic of the browser page, driven natively by the pilot client
+# tests (ADR 0015, step 8).
+terrarover-pilot-web.workspace = true
 
 [[test]]
 name = "runtime_sim"
@@ -48,4 +51,8 @@ required-features = ["sim"]
 
 [[test]]
 name = "runtime_trp"
+required-features = ["sim"]
+
+[[test]]
+name = "pilot_client"
 required-features = ["sim"]

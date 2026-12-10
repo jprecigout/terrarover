@@ -206,7 +206,8 @@ stateDiagram-v2
   la page se fige, le rover s'arrête seul en 0,3 s.
 - **Commandes au repos d'abord** : après l'ouverture d'une session, un Stop, un arrêt d'urgence,
   un mode autonome ou un arrêt décidé par le rover (sûreté, batterie), la conduite ne reprend qu'après avoir relâché les commandes. Une touche
-  restée enfoncée pendant une reconnexion ne relance donc pas le rover.
+  restée enfoncée pendant une reconnexion ne relance donc pas le rover. Même règle quand la page
+  s'est figée plus de 0,3 s : le rover s'est arrêté, il faut relâcher puis repartir.
 - **Arrêt d'urgence** : bouton rouge toujours visible en bas de l'écran, touche Échap, bouton Y
   de la manette ; « Reprendre » sort de l'arrêt si sa cause a disparu. Espace ou bouton B :
   Stop.

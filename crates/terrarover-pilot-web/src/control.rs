@@ -18,6 +18,12 @@
 //!   halt), drive orders are ignored until the controls are back at rest. A key still held
 //!   during a reconnection, or a gamepad stick left pushed, cannot restart the
 //!   rover by surprise;
+//! - **stale drive**: a held order last sent longer ago than the rover's
+//!   dead-man delay (the page froze) is not repeated: the rover has stopped
+//!   or is about to, and its state change may still be on its way. The
+//!   stream is disarmed as above, so that waking up never restarts the rover
+//!   before the controls are released, whichever of the timer and the state
+//!   change comes first (ADR 0015, note 50);
 //! - **acknowledgements**: discrete orders are remembered by frame number, so
 //!   that `Ack` and `Outcome` are labelled for the page (ADR 0016).
 //!
@@ -28,14 +34,16 @@
 //!     Armed --> Driving : drive ≠ 0 (sent now)
 //!     Driving --> Driving : same order, repeated every 100 ms
 //!     Driving --> Armed : drive (0, 0) (sent once)
-//!     Driving --> Disarmed : Stop, emergency stop, autonomous mode, rover stopped
+//!     Driving --> Disarmed : Stop, emergency stop, autonomous mode, rover stopped, stale
 //!     Armed --> Disarmed : Stop, emergency stop, autonomous mode, rover stopped
 //! ```
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use terrarover_trp::wire::{AckOutcome, Event, HeadDegrees, Mode, Permille, Rgb, State, Verdict};
+use terrarover_trp::wire::{
+    AckOutcome, Event, HeadDegrees, Mode, Permille, Rgb, State, Timing, Verdict,
+};
 use terrarover_trp::{ClientMessage, Psk, ServerMessage};
 
 use crate::connection::{Connection, Received};
@@ -71,16 +79,29 @@ struct DriveStream {
     pending: bool,
     /// Repetition period while non-zero.
     repeat: Duration,
+    /// Dead-man delay of the rover: a held order not sent for longer is
+    /// stale.
+    stale_after: Duration,
 }
 
 impl DriveStream {
-    const fn disarmed(repeat: Duration) -> Self {
+    const fn disarmed(repeat: Duration, stale_after: Duration) -> Self {
         Self {
             armed: false,
             current: (Permille::ZERO, Permille::ZERO),
             last_sent: Millis::ZERO,
             pending: false,
             repeat,
+            stale_after,
+        }
+    }
+
+    /// Disarms a held order that the page could not repeat in time: the
+    /// rover's dead-man has stopped it (or will before the next frame
+    /// arrives), so sending it again would restart the rover by surprise.
+    fn expire(&mut self, now: Millis) {
+        if self.is_moving() && now.since(self.last_sent) > self.stale_after {
+            self.disarm();
         }
     }
 
@@ -138,7 +159,12 @@ impl ControlPilot {
             connection: Connection::start(psk, terrarover_trp::wire::Channel::Control, takeover)?,
             started: now,
             heartbeat: None,
-            drive: DriveStream::disarmed(DRIVE_REPEAT),
+            // Dead-man delay of the default timing until the `Welcome`
+            // announces the rover's own; no drive order is sent before then.
+            drive: DriveStream::disarmed(
+                DRIVE_REPEAT,
+                Duration::from_millis(Timing::default().drive_refresh_ms.into()),
+            ),
             pending: VecDeque::new(),
             updates: Vec::new(),
         })
@@ -166,8 +192,10 @@ impl ControlPilot {
                 // A third of the dead-man delay leaves two repetitions of
                 // margin before the rover stops; 10 Hz at most.
                 let refresh = Duration::from_millis(welcome.timing.drive_refresh_ms.into());
-                self.drive =
-                    DriveStream::disarmed((refresh / 3).clamp(MIN_DRIVE_REPEAT, DRIVE_REPEAT));
+                self.drive = DriveStream::disarmed(
+                    (refresh / 3).clamp(MIN_DRIVE_REPEAT, DRIVE_REPEAT),
+                    refresh,
+                );
                 self.updates
                     .push(Update::opened(welcome.version, &welcome.timing));
                 // The page shows the telemetry: ask for it once.
@@ -215,6 +243,7 @@ impl ControlPilot {
                 client_ms: now.wrapping_u32(),
             });
         }
+        self.drive.expire(now);
         if self.drive.due(now) {
             self.send_drive(now);
         }
@@ -240,6 +269,9 @@ impl ControlPilot {
         if !self.is_open() {
             return Ok(());
         }
+        // Before anything else: a changed order after a freeze must not slip
+        // through as a regular change.
+        self.drive.expire(now);
         if !self.drive.armed {
             // The rover is already at rest (stop on opening or on the disarming
             // order): nothing to send, only the release to notice.
@@ -611,6 +643,56 @@ mod tests {
     }
 
     #[test]
+    fn a_frozen_page_needs_a_release_after_waking_up() {
+        // Dead-man delay of the default timing: 300 ms.
+        let (mut pilot, mut rover) = open(at(0));
+        pilot.drive(0, 0, at(10)).unwrap();
+        pilot.drive(500, 0, at(20)).unwrap();
+        assert_eq!(sent(&mut pilot, &mut rover), vec![drive(500, 0)]);
+        reply(
+            &mut pilot,
+            &mut rover,
+            ServerMessage::Pong {
+                client_ms: 0,
+                state: State::Active(Mode::Manual),
+            },
+            at(30),
+        );
+        pilot.take_updates();
+        // A late repetition within the dead-man delay is still sent.
+        pilot.poll(at(320));
+        assert_eq!(
+            sent(&mut pilot, &mut rover),
+            vec![ClientMessage::Ping { client_ms: 320 }, drive(500, 0)]
+        );
+        // Frozen for longer than the dead-man delay, before the rover's
+        // state change arrives: the held order is not repeated…
+        pilot.poll(at(621));
+        assert_eq!(
+            sent(&mut pilot, &mut rover),
+            vec![ClientMessage::Ping { client_ms: 621 }]
+        );
+        // …nor a changed one, until the controls are released.
+        pilot.drive(700, 0, at(630)).unwrap();
+        pilot.poll(at(700));
+        assert!(sent(&mut pilot, &mut rover).is_empty());
+        pilot.drive(0, 0, at(710)).unwrap();
+        pilot.drive(500, 0, at(720)).unwrap();
+        assert_eq!(sent(&mut pilot, &mut rover), vec![drive(500, 0)]);
+    }
+
+    #[test]
+    fn a_changed_order_after_a_freeze_is_not_sent() {
+        let (mut pilot, mut rover) = open(at(0));
+        pilot.drive(0, 0, at(10)).unwrap();
+        pilot.drive(500, 0, at(20)).unwrap();
+        assert_eq!(sent(&mut pilot, &mut rover), vec![drive(500, 0)]);
+        // The page wakes up and reads the controls before its timer fires.
+        pilot.drive(600, 0, at(400)).unwrap();
+        assert!(sent(&mut pilot, &mut rover).is_empty());
+    }
+
+    #[test]
     fn changes_are_limited_but_release_is_immediate() {
         let (mut pilot, mut rover) = open(at(0));
         pilot.drive(0, 0, at(100)).unwrap();
@@ -679,6 +761,47 @@ mod tests {
         pilot.drive(800, 0, at(198)).unwrap();
         pilot.poll(at(199));
         assert!(sent(&mut pilot, &mut rover).is_empty());
+    }
+
+    #[test]
+    fn staleness_follows_the_announced_dead_man_delay() {
+        // A rover announcing 150 ms: a held order unsent for 151 ms is stale,
+        // where the default timing (300 ms) would still repeat it.
+        let mut pilot = ControlPilot::new(&psk(), false, at(0)).unwrap();
+        let first = pilot.take_outgoing().unwrap();
+        let (server, answer) = ServerHandshake::new(&psk())
+            .unwrap()
+            .respond(&first)
+            .unwrap();
+        pilot.receive(&answer, at(0));
+        let Negotiation::Agreed(auth) = server
+            .receive_hello(&pilot.take_outgoing().unwrap(), VersionRange::CURRENT)
+            .unwrap()
+        else {
+            panic!("refused");
+        };
+        let timing = Timing {
+            drive_refresh_ms: 150,
+            ..Timing::default()
+        };
+        let (mut rover, welcome) = auth.welcome(timing).unwrap();
+        pilot.receive(&welcome, at(0));
+        assert_eq!(
+            sent(&mut pilot, &mut rover),
+            vec![ClientMessage::Subscribe { telemetry: true }]
+        );
+        pilot.drive(0, 0, at(10)).unwrap();
+        pilot.drive(500, 0, at(20)).unwrap();
+        assert_eq!(sent(&mut pilot, &mut rover), vec![drive(500, 0)]);
+        // Repeated every 50 ms (a third of 150 ms) while the page keeps up…
+        pilot.poll(at(70));
+        assert_eq!(sent(&mut pilot, &mut rover), vec![drive(500, 0)]);
+        // …stale 151 ms after the last frame: only the ping goes out.
+        pilot.poll(at(221));
+        assert_eq!(
+            sent(&mut pilot, &mut rover),
+            vec![ClientMessage::Ping { client_ms: 221 }]
+        );
     }
 
     #[test]
