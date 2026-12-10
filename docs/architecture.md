@@ -153,9 +153,10 @@ terrarover/
 │   ├── terrarover-remote/
 │   │   ├── src/{lib.rs, arbiter.rs, camera.rs, net.rs,
 │   │   │        freenove/{mod.rs, protocol.rs, command_server.rs, keepalive.rs, video_server.rs},
-│   │   │        web/{mod.rs, http.rs, site.rs, backoff.rs}}
+│   │   │        web/{mod.rs, http.rs, site.rs, backoff.rs},
+│   │   │        trp/{mod.rs, control.rs, convert.rs, video.rs}}
 │   │   └── tests/{command_server.rs, video_server.rs,     # TCP sur 127.0.0.1, port 0
-│   │              web_server.rs}                         # TLS réel, certificat généré (rcgen)
+│   │              web_server.rs, trp_sessions.rs}        # TLS réel, certificat généré (rcgen)
 │   └── terrarover/
 │       ├── build.rs                                      # commit Git court (bannière)
 │       ├── src/{main.rs, lib.rs, banner.rs, config.rs, runtime.rs, observers.rs, sim.rs}
@@ -220,6 +221,7 @@ serveur Python).
 | 9 | Nom `FreenoveRemoteServer` dans `remote::freenove` | Type défini dans `freenove::command_server`, réexporté par `freenove` et à la racine du crate | Un module par serveur, comme l'arborescence |
 | 10 | — (ADR 0015 § 7, § 8) | `remote::arbiter` : `RemoteArbiter` (Freenove suspendu pendant une session TRP et `remote.resume_delay` après) partagé par les deux serveurs Freenove (`with_arbiter`) ; chaque commande Freenove est mise en file **sous le verrou de l'arbitre** (`with_freenove`), `Stop` et `LinkLost` compris (abandonnés dès qu'une session TRP a la main) ; clients fermés et nouvelles connexions refusées tant que Freenove est suspendu. `remote::camera::SharedCamera` : caméra à compteur d'utilisateurs (`CameraUse`, RAII), démarrée par le premier, arrêtée par le dernier ; `VideoServer::bind` prend un `Arc<SharedCamera>` ; la session de commande TRP tiendra un `TrpLease` (RAII) : Freenove ne peut pas rester suspendu après la fin ou la panique de la session | Une commande Freenove ne peut pas passer après le `Stop` de la session TRP ; un `LinkLost` Freenove tardif ne freine pas le rover piloté au navigateur ; la caméra n'est pas arrêtée sous les pieds de la vidéo TRP |
 | 11 | — (ADR 0015 § 1, § 2, § 9) | `remote::web` : `WebServer` (thread `remote-web`) traite **une connexion à la fois**, chaque lecture et écriture passant par un `DeadlineStream` (`remote::net`) borné par `handshake_timeout` (2 s) : TLS `rustls`, une requête HTTP/1.1 (`httparse`, HTTP/1.1 seul, en-tête ≤ 8 Kio et ≤ 32 champs, `Host`/`Origin` uniques, `GET` seul, aucun octet après l'en-tête), fichier statique (`StaticSite`, en-têtes CSP, `nosniff`, `no-store`) ou montée en WebSocket (`tungstenite` en mode brut, clé et version vérifiées — 426 si la version n'est pas 13 —, messages ≤ 65 535 octets, `Origin` égal à `https://<Host>`), puis poignée de main Noise et `Hello`. Session authentifiée remise par `SessionQueue` (capacité 1) avec sa garde `Occupied` (compteur) ; sinon `Goodbye(Busy)`, `Goodbye(ProtocolError)` (canal du `Hello` ≠ chemin) ou `Goodbye(Shutdown)` (plus de thread de session). Tout échec après la montée en WebSocket (mauvaise clé, silence, message non binaire) : attente par adresse (IPv6 par préfixe /64 ; 1 s doublée jusqu'à 30 s ; 256 entrées au plus). Les utilitaires de socket de `freenove` (`bind_listener`, `prepare_stream`, `is_timeout`, `ServerHandle::spawn`) sont partagés en `pub(crate)` | Un thread de plus seulement ; aucun client, même lent, ne tient le thread plus de 2 s ; le `Welcome` reste au thread de session (typestate `Authenticated`) ; un `takeover` ne libère pas le canal |
+| 12 | — (ADR 0015 § 4 à § 8) | `remote::trp` : `TrpControlServer` (thread `remote-trp-ctl`) et `TrpVideoServer` (`remote-trp-video`) servent chacun **une session à la fois**, reçue de `remote-web` ; une session remise avec `takeover` remplace la session en cours (`Goodbye(Replaced)`). Session de commande : `enter_trp` (bail), puis `Stop` réessayé, puis `Welcome` ; `SessionGuard` (RAII) met `LinkLost` en file à **toute** fin de session (panique comprise), avant d'écrire le `Goodbye`, réessai borné au délai de lien (1 s) comme pour les `Stop` ; homme mort armé par un ordre de conduite non nul, désarmé seulement par un relâchement ou un ordre discret effectivement mis en file ; logique `ControlLogic` sans socket ni thread (trame, événement, temps → messages ; requêtes par le port interne `Submit`), testée avec une file factice ; conversions fil ↔ cœur dans `trp::convert`. Session vidéo : caméra partagée (`CameraUse`), dernière image découpée (`terrarover_trp::video`), au plus `max_frame_rate` images/s, images non nouvelles sautées, `Pong` avec état `Other`, délai de lien comme la commande, ni bail ni `LinkLost`. Sockets : délai de poignée de main retiré (`set_deadline(None)`), lecture bornée à `poll_interval` (20 ms), écriture à `write_timeout` (1 s, au-delà : lien perdu) | Logique de session testable sans réseau ; la vidéo ne retarde jamais la commande ; aucune fin de session ne laisse le rover rouler |
 
 ### 3.3 Écarts d'implémentation du binaire `terrarover`
 
@@ -285,6 +287,9 @@ serveur Python).
 | `RemoteArbiter`, `TrpLease` | `remote::arbiter` | Machine d'états (pattern State) `FreenoveOpen` → `TrpActive` → `Resuming` : quel protocole peut piloter ; `enter_trp` rend un `TrpLease` (RAII) dont la destruction, même par panique, lance le délai de reprise ; partagée par les serveurs (`Arc`, injectée par le runtime). |
 | `WebServer` | `remote::web` | Serveur HTTPS du client navigateur : page de pilotage, montée en WebSocket, poignée de main Noise et `Hello`, attente par adresse après un échec ; remet les sessions authentifiées (`NewSession`) par une `SessionQueue` par canal. |
 | `SessionQueue`, `SessionInbox`, `Occupied` | `remote::web` | Remise d'une session authentifiée au thread de session (capacité 1) ; `Occupied` (RAII, compteur), créé à la remise et porté par `NewSession`, garde le canal occupé tant qu'une session vit. |
+| `TrpControlServer`, `TrpVideoServer` | `remote::trp` | Threads de session TRP : commande (ordres, acquittements, heartbeat, homme mort, événements, bail de l'arbitre) et vidéo (images de la caméra partagée). |
+| `ControlLogic` | `remote::trp::control` (privé) | Décisions d'une session de commande sans socket ni thread : trame, événement ou passage du temps → messages à envoyer et fin de session ; requêtes déposées par le port interne `Submit` (file réelle ou factice). |
+| `SessionGuard` | `remote::trp` (privé) | Met `LinkLost` en file à sa destruction (RAII), même lors d'une panique : aucune fin de session de commande ne laisse le rover rouler. |
 | `DeadlineStream` | `remote::net` | `TcpStream` dont chaque lecture et écriture réarme le délai avec le temps restant avant une échéance globale : une poignée de main TLS, une requête ou un message WebSocket, quel que soit le nombre d'appels système, se termine à l'échéance (slowloris). |
 | `SharedCamera`, `CameraUse` | `remote::camera` | Caméra partagée par les serveurs vidéo : démarrée au premier utilisateur, arrêtée au dernier (RAII). |
 | `Runtime` | `terrarover::runtime` | Construit le `Rover`, démarre les threads (contrôle, superviseur, réseau), canaux bornés, cadencement de la boucle, battement ; abaisse le `TripFlag` quand un `Resume` est accepté depuis `Halted(LoopStalled)` ; arrêt ordonné ; `cut_all()` à sa destruction. |
@@ -1391,6 +1396,31 @@ sequenceDiagram
     RV->>RV: Active → Idle, brake()
 ```
 
+### 7.3 Session de commande TRP : remplacement et fin (ADR 0015 § 5, § 7)
+
+```mermaid
+sequenceDiagram
+    participant B1 as Navigateur 1
+    participant B2 as Navigateur 2
+    participant T as remote-trp-ctl
+    participant A as RemoteArbiter
+    participant Q as file de commandes
+    T->>A: enter_trp (bail n° 1)
+    T->>Q: Stop (réessayé ≤ 1 s)
+    T-->>B1: Welcome
+    B2->>T: Hello { takeover } (remis par remote-web)
+    T->>Q: LinkLost (SessionGuard, avant tout écrit)
+    T-->>B1: Goodbye(Replaced)
+    Note over T,A: bail n° 1 rendu : sans effet, rien n'a rouvert Freenove
+    T->>A: enter_trp (bail n° 2)
+    T->>Q: Stop
+    T-->>B2: Welcome
+    Note over B2,T: silence > 1 s, Goodbye, erreur ou arrêt
+    T->>Q: LinkLost (SessionGuard)
+    T-->>B2: Goodbye(raison)
+    T->>A: bail n° 2 rendu → Resuming (remote.resume_delay)
+```
+
 ## 8. Machine d'états du rover
 
 ```mermaid
@@ -1687,6 +1717,8 @@ Modèle synchrone à threads (ADR 0003) :
 | `remote-cmd` | Serveur TCP commandes (1 client), lecture avec timeout, keepalive TCP ; réessais de `LinkLost`/`Stop` | E/S bloquantes | `SyncSender<Request>` ; `Receiver<RoverEvent>` ; `Arc<RemoteArbiter>` (suspendu pendant une session TRP) |
 | `remote-video` | Envoi de la dernière image | ≤ fps caméra | `Arc<SharedCamera>` (caméra partagée avec la vidéo TRP) ; `Arc<RemoteArbiter>` |
 | `remote-web` (ADR 0015, branché à l'étape 6) | TLS, page de pilotage, WebSocket, poignée de main Noise et `Hello` ; une connexion à la fois, ≤ `handshake_timeout` (2 s) | E/S bloquantes | `SessionQueue` (×2, contrôle et vidéo) |
+| `remote-trp-ctl` (ADR 0015, branché à l'étape 6) | Session de commande TRP : ordres, acquittements, heartbeat, homme mort, événements | Lecture ≤ 20 ms | `SessionInbox` ; `SyncSender<Request>` ; `Receiver<RoverEvent>` (son propre `ChannelObserver`) ; `Arc<RemoteArbiter>` ; `Arc<RequestIds>` |
+| `remote-trp-video` (ADR 0015, branché à l'étape 6) | Session vidéo TRP : dernière image découpée | ≤ `max_frame_rate` (15 i/s) | `SessionInbox` ; `Arc<SharedCamera>` |
 | `camera-reader` | Lecture de `rpicam-vid` (stdout), découpage JPEG | fps caméra | emplacement unique « dernière image » |
 | processus `rpicam-vid` | Capture et encodage MJPEG | 15 fps | tube stdout |
 | `sim-clock` (`run --sim` seulement) | Fait suivre le temps réel à la `ManualClock` du monde simulé | 2 ms | `Arc<ManualClock>` |
